@@ -359,7 +359,10 @@ export class ThinkAgent extends Think<Env> {
 				defaultUrl: previewUrl,
 			}),
 			// Agent-native CLI-Anything software harnesses (diagrams, documents, media, tools).
-			cli_anything: createCliAnythingTool(),
+			cli_anything: createCliAnythingTool({
+				env: this.env,
+				agentId: this.name,
+			}),
 		} as unknown as ToolSet;
 	}
 

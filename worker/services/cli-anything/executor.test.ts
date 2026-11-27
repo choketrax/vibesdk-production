@@ -7,6 +7,9 @@ import {
 	searchHubClis,
 	getHubCliInfo,
 	runHarness,
+	installHubCli,
+	validateHarness,
+	validateSafeArguments,
 } from './executor';
 import { createCliAnythingTool } from '../../agents/think/cli-anything-tool';
 
@@ -28,6 +31,31 @@ describe('CLI-Anything Integration Service', () => {
 			}
 		}
 		tempDirs.length = 0;
+	});
+
+	it('should validate approved packages and reject unapproved packages', () => {
+		expect(validateHarness('mermaid')).toBe(true);
+		expect(validateHarness('cli-anything-mermaid')).toBe(true);
+		expect(validateHarness('drawio')).toBe(true);
+		expect(validateHarness('blender')).toBe(true);
+		expect(validateHarness('gimp')).toBe(true);
+
+		// Unapproved packages must be rejected
+		expect(validateHarness('malicious-pkg')).toBe(false);
+		expect(validateHarness('curl')).toBe(false);
+		expect(validateHarness('bash')).toBe(false);
+	});
+
+	it('should detect and reject shell injection metacharacters', () => {
+		expect(validateSafeArguments(['project', 'new'])).toBe(true);
+		expect(validateSafeArguments(['diagram.json'])).toBe(true);
+
+		// Shell metacharacters must be blocked
+		expect(validateSafeArguments(['test; rm -rf /'])).toBe(false);
+		expect(validateSafeArguments(['test && whoami'])).toBe(false);
+		expect(validateSafeArguments(['test | cat'])).toBe(false);
+		expect(validateSafeArguments(['test `id`'])).toBe(false);
+		expect(validateSafeArguments(['test $(id)'])).toBe(false);
 	});
 
 	it('should list available software harnesses from CLI-Hub', async () => {
@@ -53,6 +81,16 @@ describe('CLI-Anything Integration Service', () => {
 		expect(result.rawOutput).toContain('Mermaid Live Editor');
 		expect(result.rawOutput).toContain('cli-anything-mermaid');
 	}, 30000);
+
+	it('should reject unapproved package installation and execution', async () => {
+		const installRes = await installHubCli('unapproved-crypto-miner');
+		expect(installRes.success).toBe(false);
+		expect(installRes.error).toContain('not in the approved CLI-Anything allowlist');
+
+		const runRes = await runHarness('unapproved-binary', ['exploit']);
+		expect(runRes.success).toBe(false);
+		expect(runRes.error).toContain('not in the approved CLI-Anything allowlist');
+	});
 
 	it('should execute an actual software operation using cli-anything-mermaid', async () => {
 		const sandboxDir = getTempDir();
