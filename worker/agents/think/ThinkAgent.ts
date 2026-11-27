@@ -163,8 +163,8 @@ function fixToolCallStream(
  * default DO-SQLite workspace.
  */
 export class ThinkAgent extends Think<Env> {
-	/** Step budget per turn (Think's default is 10). */
-	override maxSteps = 25;
+	/** Step budget per turn (Think's default is 10, expanded to 100 for end-to-end builds). */
+	override maxSteps = 100;
 	/** SpaceDO has no shell; expose only the explicit file tools. */
 	override workspaceBash = false;
 

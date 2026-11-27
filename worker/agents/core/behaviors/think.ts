@@ -1214,7 +1214,7 @@ export class ThinkCodingBehavior
 			stage: qualification.outcome === 'Reject' ? 'rejected' : 'qualified',
 			qualification,
 			budget: {
-				maxStepsPerJob: 75,
+				maxStepsPerJob: 200,
 				usedSteps: 0,
 				maxRepairCycles: 3,
 				usedRepairCycles: 0,
