@@ -21,6 +21,7 @@ import { createDeploySpaceTool } from './deploy-tool';
 import { createCommitTool } from './commit-tool';
 import { createSetTitleTool } from './set-title-tool';
 import { createSubmitConversionSpecTool } from './conversion-spec-tool';
+import { createCliAnythingTool } from './cli-anything-tool';
 import { selectThinkContextMessages } from './context-selector';
 import { getUserConfigurableSettings } from '../../config';
 import { RateLimitService } from '../../services/rate-limit/rateLimits';
@@ -357,6 +358,8 @@ export class ThinkAgent extends Think<Env> {
 				env: this.env,
 				defaultUrl: previewUrl,
 			}),
+			// Agent-native CLI-Anything software harnesses (diagrams, documents, media, tools).
+			cli_anything: createCliAnythingTool(),
 		} as unknown as ToolSet;
 	}
 
