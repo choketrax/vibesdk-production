@@ -129,7 +129,7 @@ async function ensureSandboxEnvironment(
 	try {
 		const checkResult = await sandboxService.executeCommands(
 			instanceId,
-			[`which ${command} || which python3`],
+			[`which ${command}`],
 			5000,
 		);
 		const first = checkResult.results?.[0];
@@ -140,12 +140,18 @@ async function ensureSandboxEnvironment(
 
 		// Provision Python and CLI-Anything packages inside the container
 		const isMermaid = command.includes('mermaid');
-		const harnessPkg = isMermaid ? 'cli-anything-mermaid' : '';
 		const commandsToRun = [
 			'which python3 >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq python3 python3-pip python3-venv)',
-			`which cli-anything-mermaid >/dev/null 2>&1 || pip3 install --break-system-packages --quiet cli-anything-hub ${harnessPkg}`.trim(),
+			'which cli-anything-hub >/dev/null 2>&1 || pip3 install --break-system-packages --quiet cli-anything-hub',
 		];
-		await sandboxService.executeCommands(instanceId, commandsToRun, 60000);
+		if (isMermaid) {
+			commandsToRun.push(
+				'which git >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq git)',
+				'pip3 install --break-system-packages --quiet git+https://github.com/HKUDS/CLI-Anything.git#subdirectory=mermaid/agent-harness',
+				'ln -sf /usr/local/python/bin/cli-anything* /usr/local/bin/ 2>/dev/null || true',
+			);
+		}
+		await sandboxService.executeCommands(instanceId, commandsToRun, 90000);
 		provisionedInstances.add(instanceId);
 	} catch {
 		// Non-fatal: proceed to attempt command execution
@@ -180,12 +186,24 @@ export async function executeCliAnything(
 
 	// 1. Cloudflare Runtime Path: Route through Sandbox Service
 	if (options.sandboxService) {
-		const instanceId = options.sandboxInstanceId || 'sandbox-default';
+		const instanceId = options.sandboxInstanceId;
+		if (!instanceId) {
+			return {
+				success: false,
+				command,
+				args,
+				error: 'Sandbox execution requires a scoped sandboxInstanceId for tenant isolation.',
+				exitCode: 1,
+				durationMs: Date.now() - startTime,
+				executorType: 'sandbox-service',
+			};
+		}
 		try {
 			// Auto-provision environment if needed (ensure python3 and harness exist)
 			await ensureSandboxEnvironment(options.sandboxService, instanceId, command);
 
-			const fullCommand = [command, ...args].join(' ');
+			const exportPath = 'export PATH="/usr/local/python/bin:$HOME/.local/bin:$PATH"';
+			const fullCommand = `${exportPath}; ${[command, ...args].join(' ')}`;
 			const response: ExecuteCommandsResponse = await options.sandboxService.executeCommands(
 				instanceId,
 				[fullCommand],

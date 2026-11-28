@@ -71,7 +71,7 @@ export interface CliAnythingToolOptions {
 export function createCliAnythingTool(opts?: CliAnythingToolOptions): Tool {
 	const sessionId = opts?.sessionId || opts?.agentId;
 	const agentId = opts?.agentId;
-	const sandboxInstanceId = opts?.sandboxInstanceId || opts?.agentId || 'sandbox-default';
+	const sandboxInstanceId = opts?.sandboxInstanceId || opts?.sessionId || opts?.agentId;
 
 	const getSandbox = async (): Promise<BaseSandboxService | undefined> => {
 		if (!sessionId || !agentId) return undefined;

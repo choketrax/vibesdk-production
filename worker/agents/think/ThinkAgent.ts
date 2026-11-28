@@ -362,6 +362,8 @@ export class ThinkAgent extends Think<Env> {
 			cli_anything: createCliAnythingTool({
 				env: this.env,
 				agentId: this.name,
+				sessionId: this.name,
+				sandboxInstanceId: this.name,
 			}),
 		} as unknown as ToolSet;
 	}

@@ -98,8 +98,8 @@
 	"containers": [
 		{
 			"class_name": "UserAppSandboxService",
-			"image": "registry.cloudflare.com/vibesdk-production-userappsandboxservice:a33549a9",
-            // "image": "registry.cloudflare.com/vibesdk-production-userappsandboxservice:cfe197fc",
+			"image": "docker.io/cloudflare/sandbox:0.12.13-python",
+            // "image": "registry.cloudflare.com/vibesdk-production-userappsandboxservice:a33549a9",
             // Altering max_instances value will have no effect. Please use the MAX_SANDBOX_INSTANCES var instead.
 			"max_instances": 10,
             // ATTENTION: Altering instance_type value will have no effect. Please use the SANDBOX_INSTANCE_TYPE var instead.

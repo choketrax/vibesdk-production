@@ -160,6 +160,14 @@ export class SandboxSdkClient extends BaseSandboxService {
      */
     private async getOrCreateSession(sessionId: string, cwd: string): Promise<ExecutionSession> {
         try {
+            // Ensure target directory exists before creating session to avoid chdir ENOENT failures
+            if (cwd && cwd !== '/workspace') {
+                try {
+                    await this.getSandbox().exec(`mkdir -p ${cwd}`);
+                } catch (mkdirErr) {
+                    this.logger.warn('Failed to ensure directory exists before session creation', { cwd, mkdirErr });
+                }
+            }
             // Try to create a new session with the specified cwd
             this.logger.info('Creating new session', { sessionId, cwd });
             const session = await this.getSandbox().createSession({ id: sessionId, cwd });
@@ -179,11 +187,10 @@ export class SandboxSdkClient extends BaseSandboxService {
                     expectedCwd: cwd, 
                     actualCwd 
                 });
-                // Try to cd to the correct directory
-                await existingSession.exec(`cd ${cwd}`);
+                // Ensure directory exists and change directory
+                await existingSession.exec(`mkdir -p ${cwd} && cd ${cwd}`);
                 const verifyResult = await existingSession.exec('pwd');
                 if (verifyResult.stdout.trim() !== cwd) {
-                    // throw new Error(`Failed to set working directory to ${cwd}, currently at ${verifyResult.stdout.trim()}`);
                     this.logger.error(`Failed to set working directory to ${cwd}, currently at ${verifyResult.stdout.trim()}`);
                 }
                 this.logger.info('Successfully changed directory for existing session', { sessionId, cwd });
@@ -199,11 +206,7 @@ export class SandboxSdkClient extends BaseSandboxService {
      */
     private async getInstanceSession(instanceId: string, cwd?: string): Promise<ExecutionSession> {
         if (!this.sessionCache.has(instanceId)) {
-            if (instanceId === 'sandbox-default') {
-                cwd = '/workspace';
-            } else {
-                cwd = cwd || `/workspace/${instanceId}`;
-            }
+            cwd = cwd || `/workspace/${instanceId}`;
             const session = await this.getOrCreateSession(instanceId, cwd);
             this.sessionCache.set(instanceId, session);
         }
@@ -212,10 +215,10 @@ export class SandboxSdkClient extends BaseSandboxService {
     }
 
     /**
-     * Get or create default session for anonymous sandbox operations
+     * Get or create default session for tenant sandbox operations
      */
     private async getDefaultSession(): Promise<ExecutionSession> {
-        return await this.getInstanceSession('sandbox-default', '/workspace');
+        return await this.getInstanceSession(this.sandboxId, `/workspace/${this.sandboxId}`);
     }
 
     private async executeCommand(instanceId: string, command: string, options?: {timeout?: number}): Promise<ExecResult> {
