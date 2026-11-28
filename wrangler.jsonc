@@ -82,13 +82,13 @@
 		"binding": "BROWSER",
 		"remote": true
 	},
-    "dispatch_namespaces": [
-        {
-            "binding": "DISPATCHER",
-            "namespace": "vibesdk-default-namespace",
-            "remote": true
-        }
-    ],
+	// "dispatch_namespaces": [
+	// 	{
+	// 		"binding": "DISPATCHER",
+	// 		"namespace": "vibesdk-default-namespace",
+	// 		"remote": true
+	// 	}
+	// ],
     "artifacts": [
         {
             "binding": "ARTIFACTS",
@@ -98,15 +98,15 @@
 	"containers": [
 		{
 			"class_name": "UserAppSandboxService",
-			"image": "registry.cloudflare.com/vibesdk-production-userappsandboxservice:cfe197fc",
+			"image": "registry.cloudflare.com/vibesdk-production-userappsandboxservice:a33549a9",
             // "image": "registry.cloudflare.com/vibesdk-production-userappsandboxservice:cfe197fc",
             // Altering max_instances value will have no effect. Please use the MAX_SANDBOX_INSTANCES var instead.
-			"max_instances": 1400,
+			"max_instances": 10,
             // ATTENTION: Altering instance_type value will have no effect. Please use the SANDBOX_INSTANCE_TYPE var instead.
             "instance_type": {
-                "vcpu": 4,
+                "vcpu": 2,
                 "memory_mib": 8192,
-                "disk_mb": 10240
+                "disk_mb": 16000
             },
             "rollout_step_percentage": 100,
 			"ssh": {
@@ -205,13 +205,8 @@
 	],
 	"routes": [
         {
-            "pattern": "build.cloudflare.dev",
+            "pattern": "appgen.companykick.com",
             "custom_domain": true
-        },
-        {
-            "pattern": "*build-preview.cloudflare.dev/*",
-            "custom_domain": false,
-            "zone_id": "db01fac4261b2604aacad8410443a3e2"
         }
     ],
 	"vars": {

@@ -18,6 +18,7 @@ import FRONTEND_DESIGN_LANDING_PAGE from './skills/frontend-design-landing-page/
 import FRONTEND_DESIGN_SAAS from './skills/frontend-design-saas/SKILL.md?raw';
 import AGENTIC_ENGINEERING from './skills/agentic-engineering/SKILL.md?raw';
 import SAAS_FOUNDATION from './skills/saas-foundation/SKILL.md?raw';
+import CLI_ANYTHING from './skills/cli-anything/SKILL.md?raw';
 
 /** Raw `SKILL.md` contents keyed by their source directory name. */
 const RAW_SKILLS: Record<string, string> = {
@@ -28,6 +29,7 @@ const RAW_SKILLS: Record<string, string> = {
 	'frontend-design-saas': FRONTEND_DESIGN_SAAS,
 	'agentic-engineering': AGENTIC_ENGINEERING,
 	'saas-foundation': SAAS_FOUNDATION,
+	'cli-anything': CLI_ANYTHING,
 };
 
 function buildEntries(): SkillManifestEntry[] {
