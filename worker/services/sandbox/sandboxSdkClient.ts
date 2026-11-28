@@ -83,7 +83,8 @@ export enum AllocationStrategy {
     ONE_TO_ONE = 'one_to_one',
 }
   
-function getAutoAllocatedSandbox(sessionId: string): string {
+function getAutoAllocatedSandbox(sessionId: string, customEnv?: Env): string {
+    const activeEnv = customEnv || (typeof env !== 'undefined' ? env : undefined);
     // Distribute sessions across available containers using consistent hashing
     // Convert session ID to hash for deterministic assignment
     let hash = 0;
@@ -95,7 +96,7 @@ function getAutoAllocatedSandbox(sessionId: string): string {
     
     hash = Math.abs(hash);
 
-    const max_instances = env.MAX_SANDBOX_INSTANCES ? Number(env.MAX_SANDBOX_INSTANCES) : 10;
+    const max_instances = activeEnv?.MAX_SANDBOX_INSTANCES ? Number(activeEnv.MAX_SANDBOX_INSTANCES) : 10;
     const containerIndex = hash % max_instances;
     const containerId = `container-pool-${containerIndex}`;
     
@@ -107,12 +108,15 @@ export class SandboxSdkClient extends BaseSandboxService {
     private sandbox: SandboxType;
     private metadataCache = new Map<string, InstanceMetadata>();
     private sessionCache = new Map<string, ExecutionSession>();
+    private customEnv?: Env;
 
-    constructor(sandboxId: string, agentId: string) {
-        if (env.ALLOCATION_STRATEGY === AllocationStrategy.MANY_TO_ONE) {
-            sandboxId = getAutoAllocatedSandbox(sandboxId);
+    constructor(sandboxId: string, agentId: string, customEnv?: Env) {
+        const activeEnv = customEnv || (typeof env !== 'undefined' ? env : undefined);
+        if (activeEnv?.ALLOCATION_STRATEGY === AllocationStrategy.MANY_TO_ONE) {
+            sandboxId = getAutoAllocatedSandbox(sandboxId, activeEnv);
         }
         super(sandboxId);
+        this.customEnv = activeEnv;
         this.sandbox = this.getSandbox();
         
         this.logger = createObjectLogger(this, 'SandboxSdkClient');
@@ -141,7 +145,11 @@ export class SandboxSdkClient extends BaseSandboxService {
 
     private getSandbox(): SandboxType {
         if (!this.sandbox) {
-            this.sandbox = getSandbox(env.Sandbox, this.sandboxId);
+            const sandboxBinding = this.customEnv?.Sandbox || (typeof env !== 'undefined' ? env.Sandbox : undefined);
+            if (!sandboxBinding) {
+                throw new Error('[SandboxSdkClient] Sandbox binding (env.Sandbox) is not available');
+            }
+            this.sandbox = getSandbox(sandboxBinding, this.sandboxId);
         }
         return this.sandbox;
     }

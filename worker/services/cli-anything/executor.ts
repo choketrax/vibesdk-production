@@ -111,6 +111,47 @@ function isCloudflareWorkerRuntime(): boolean {
 	);
 }
 
+// Cache of initialized sandbox instances to avoid redundant provisioning
+const provisionedInstances = new Set<string>();
+
+/**
+ * Ensures Python and required CLI-Anything harness packages are available in the sandbox.
+ */
+async function ensureSandboxEnvironment(
+	sandboxService: BaseSandboxService,
+	instanceId: string,
+	command: string,
+): Promise<void> {
+	if (provisionedInstances.has(instanceId)) {
+		return;
+	}
+
+	try {
+		const checkResult = await sandboxService.executeCommands(
+			instanceId,
+			[`which ${command} || which python3`],
+			5000,
+		);
+		const first = checkResult.results?.[0];
+		if (first && first.success && first.output && first.output.trim().length > 0) {
+			provisionedInstances.add(instanceId);
+			return;
+		}
+
+		// Provision Python and CLI-Anything packages inside the container
+		const isMermaid = command.includes('mermaid');
+		const harnessPkg = isMermaid ? 'cli-anything-mermaid' : '';
+		const commandsToRun = [
+			'which python3 >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq python3 python3-pip python3-venv)',
+			`which cli-anything-mermaid >/dev/null 2>&1 || pip3 install --break-system-packages --quiet cli-anything-hub ${harnessPkg}`.trim(),
+		];
+		await sandboxService.executeCommands(instanceId, commandsToRun, 60000);
+		provisionedInstances.add(instanceId);
+	} catch {
+		// Non-fatal: proceed to attempt command execution
+	}
+}
+
 /**
  * Execute a CLI-Anything command inside a verified isolated execution environment.
  * In Cloudflare Workers, commands are routed through VibeSDK's isolated sandbox service.
@@ -138,11 +179,15 @@ export async function executeCliAnything(
 	}
 
 	// 1. Cloudflare Runtime Path: Route through Sandbox Service
-	if (options.sandboxService && options.sandboxInstanceId) {
+	if (options.sandboxService) {
+		const instanceId = options.sandboxInstanceId || 'sandbox-default';
 		try {
+			// Auto-provision environment if needed (ensure python3 and harness exist)
+			await ensureSandboxEnvironment(options.sandboxService, instanceId, command);
+
 			const fullCommand = [command, ...args].join(' ');
 			const response: ExecuteCommandsResponse = await options.sandboxService.executeCommands(
-				options.sandboxInstanceId,
+				instanceId,
 				[fullCommand],
 				timeoutMs,
 			);
@@ -326,10 +371,18 @@ export async function executeCliAnything(
 }
 
 /**
+ * Resolves the python executable based on the environment (python3 in Linux sandbox, python in local Windows/macOS).
+ */
+function getPythonCommand(options?: CliAnythingExecOptions): string {
+	return options?.sandboxService ? 'python3' : 'python';
+}
+
+/**
  * List CLIs available in the CLI-Anything Hub.
  */
 export async function listHubClis(options?: CliAnythingExecOptions): Promise<CliAnythingResponse> {
-	return executeCliAnything('python', ['-m', 'cli_hub.cli', 'list'], options);
+	const python = getPythonCommand(options);
+	return executeCliAnything(python, ['-m', 'cli_hub.cli', 'list'], options);
 }
 
 /**
@@ -350,7 +403,8 @@ export async function searchHubClis(
 			executorType: 'local-isolated',
 		};
 	}
-	return executeCliAnything('python', ['-m', 'cli_hub.cli', 'search', query], options);
+	const python = getPythonCommand(options);
+	return executeCliAnything(python, ['-m', 'cli_hub.cli', 'search', query], options);
 }
 
 /**
@@ -371,7 +425,8 @@ export async function getHubCliInfo(
 			executorType: 'local-isolated',
 		};
 	}
-	return executeCliAnything('python', ['-m', 'cli_hub.cli', 'info', name], options);
+	const python = getPythonCommand(options);
+	return executeCliAnything(python, ['-m', 'cli_hub.cli', 'info', name], options);
 }
 
 /**
@@ -392,7 +447,8 @@ export async function installHubCli(
 			executorType: 'local-isolated',
 		};
 	}
-	return executeCliAnything('python', ['-m', 'cli_hub.cli', 'install', name], {
+	const python = getPythonCommand(options);
+	return executeCliAnything(python, ['-m', 'cli_hub.cli', 'install', name], {
 		...options,
 		timeoutMs: options?.timeoutMs ?? 60000,
 	});

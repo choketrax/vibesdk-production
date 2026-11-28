@@ -71,13 +71,15 @@ export interface CliAnythingToolOptions {
 export function createCliAnythingTool(opts?: CliAnythingToolOptions): Tool {
 	const sessionId = opts?.sessionId || opts?.agentId;
 	const agentId = opts?.agentId;
+	const sandboxInstanceId = opts?.sandboxInstanceId || opts?.agentId || 'sandbox-default';
 
 	const getSandbox = async (): Promise<BaseSandboxService | undefined> => {
 		if (!sessionId || !agentId) return undefined;
 		try {
 			const { getSandboxService } = await import('../../services/sandbox/factory');
-			return getSandboxService(sessionId, agentId);
-		} catch {
+			return getSandboxService(sessionId, agentId, opts?.env);
+		} catch (err) {
+			console.warn('[createCliAnythingTool] Failed to resolve SandboxService:', err);
 			return undefined;
 		}
 	};
@@ -91,7 +93,7 @@ export function createCliAnythingTool(opts?: CliAnythingToolOptions): Tool {
 			const execOpts = {
 				cwd: opts?.defaultCwd,
 				sandboxService,
-				sandboxInstanceId: opts?.sandboxInstanceId,
+				sandboxInstanceId,
 			};
 
 			try {
@@ -184,7 +186,7 @@ export function createCliAnythingTool(opts?: CliAnythingToolOptions): Tool {
 							cwd: opts?.defaultCwd,
 							dryRun,
 							sandboxService,
-							sandboxInstanceId: opts?.sandboxInstanceId,
+							sandboxInstanceId,
 						});
 						return JSON.stringify({
 							action: 'run',
