@@ -414,4 +414,125 @@ describe('GitHub Agentic End-to-End Issue-to-Pull-Request Workflow', () => {
 		expect(res2.success).toBe(false);
 		expect(res2.error).toContain('Spend control policy violation: Budget limit');
 	});
+
+	it('13. 100 Simultaneous Duplicate Deliveries Result in Exactly One Task and One Budget Reservation', async () => {
+		const secret = 'webhook-secret-100-concurrency';
+		const deliveryId = `concurrent-delivery-${Date.now()}`;
+		const rawPayload = JSON.stringify({
+			action: 'opened',
+			repository: { full_name: 'companykick/seo-platform' },
+			sender: { login: 'operator-ck' },
+			issue: {
+				number: 104,
+				title: 'High concurrency webhook stress test',
+				labels: [{ name: 'fix-with-vibe' }],
+			},
+		});
+
+		const encoder = new TextEncoder();
+		const key = await crypto.subtle.importKey(
+			'raw',
+			encoder.encode(secret),
+			{ name: 'HMAC', hash: 'SHA-256' },
+			false,
+			['sign']
+		);
+		const sigBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(rawPayload));
+		const hexSig = Array.from(new Uint8Array(sigBuffer))
+			.map((b) => b.toString(16).padStart(2, '0'))
+			.join('');
+
+		// Mock DO transactional storage with serialized execution
+		const doStorage = new Map<string, any>();
+		let lock = Promise.resolve();
+		const serializedDoCall = async (fn: () => Promise<any>) => {
+			const next = lock.then(fn);
+			lock = next.catch(() => {});
+			return next;
+		};
+
+		const mockDOStub = {
+			checkAndMarkDelivery: async (delId: string) => {
+				return serializedDoCall(async () => {
+					const k = `delivery:${delId}`;
+					if (doStorage.has(k)) {
+						return { isDuplicate: true, firstSeen: doStorage.get(k) };
+					}
+					const now = Date.now();
+					doStorage.set(k, now);
+					return { isDuplicate: false, firstSeen: now };
+				});
+			},
+			reserveBudget: async (tenantId: string, taskId: string, maxCostUsd: number, ceilingUsd: number) => {
+				return serializedDoCall(async () => {
+					const reservations = doStorage.get(`spend:${tenantId}:reservations`) || {};
+					const resId = `res_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+					reservations[resId] = maxCostUsd;
+					doStorage.set(`spend:${tenantId}:reservations`, reservations);
+					return {
+						success: true,
+						reservationId: resId,
+						reservedUsd: maxCostUsd,
+						remainingBudgetUsd: ceilingUsd - maxCostUsd,
+					};
+				});
+			},
+		};
+
+		const env = {
+			GITHUB_WEBHOOK_SECRET: secret,
+			ALLOWED_GITHUB_REPOS: 'companykick/seo-platform',
+			ALLOWED_GITHUB_ACTORS: 'operator-ck',
+			DORateLimitStore: {
+				getByName: (_name: string) => mockDOStub,
+			},
+		} as unknown as Env;
+
+		// Fire 100 simultaneous webhook deliveries with the exact same delivery ID
+		const requests = Array.from({ length: 100 }, () => {
+			const req = new Request('https://appgen.companykick.com/api/webhooks/github', {
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/json',
+					'X-GitHub-Event': 'issues',
+					'X-GitHub-Delivery': deliveryId,
+					'X-Hub-Signature-256': `sha256=${hexSig}`,
+				},
+				body: rawPayload,
+			});
+			return GitHubWebhookController.handleWebhook(req, env, {} as ExecutionContext, {} as any);
+		});
+
+		const responses = await Promise.all(requests);
+		expect(responses.length).toBe(100);
+
+		// All 100 responses must be HTTP 200 OK
+		responses.forEach((res) => {
+			expect(res.status).toBe(200);
+		});
+
+		const bodies = await Promise.all(responses.map((r) => r.json() as Promise<any>));
+
+		const nonDuplicates = bodies.filter((b) => !b.data.duplicate);
+		const duplicates = bodies.filter((b) => b.data.duplicate);
+
+		// Exactly ONE request must succeed as a new task with actionable prompt and budget reservation
+		expect(nonDuplicates.length).toBe(1);
+		expect(nonDuplicates[0].data.actionablePrompt).toBeDefined();
+		expect(nonDuplicates[0].data.actionablePrompt).toContain('Investigate GitHub issue #104');
+		expect(nonDuplicates[0].data.budgetReservation).toBeDefined();
+		expect(nonDuplicates[0].data.budgetReservation.reservedUsd).toBe(0.5);
+
+		// Exactly 99 requests must be flagged as duplicates with NO actionable prompt and NO budget reservation
+		expect(duplicates.length).toBe(99);
+		duplicates.forEach((dup) => {
+			expect(dup.data.duplicate).toBe(true);
+			expect(dup.data.actionablePrompt).toBeNull();
+			expect(dup.data.budgetReservation).toBeNull();
+		});
+
+		// Exactly one reservation exists in storage
+		const reservations = doStorage.get('spend:companykick:reservations');
+		expect(Object.keys(reservations || {}).length).toBe(1);
+	});
 });

@@ -36,11 +36,23 @@ export class SpendControlBudgetService {
 
 	/**
 	 * Reserve budget for an autonomous engineering task before execution starts.
+	 * Transactional DO storage guarantees atomic reservation across concurrent tasks.
 	 */
 	static async reserveBudget(
 		env: Env,
 		req: BudgetReservationRequest
 	): Promise<BudgetReservationResult> {
+		if (env.DORateLimitStore) {
+			const stub = (env.DORateLimitStore as any).getByName(`spend:${req.tenantId}`);
+			return await stub.reserveBudget(
+				req.tenantId,
+				req.taskId,
+				req.maxCostUsd,
+				SpendControlBudgetService.DEFAULT_TENANT_BUDGET_USD
+			);
+		}
+
+		// Fallback for test environments without DO binding
 		const kv = (env as unknown as { VibecoderStore?: KVNamespace }).VibecoderStore;
 		const tenantKey = `spend:tenant:${req.tenantId}:balance`;
 
@@ -93,6 +105,17 @@ export class SpendControlBudgetService {
 		env: Env,
 		req: BudgetSettlementRequest
 	): Promise<BudgetSettlementResult> {
+		if (env.DORateLimitStore) {
+			const stub = (env.DORateLimitStore as any).getByName(`spend:${req.tenantId}`);
+			return await stub.settleBudget(
+				req.tenantId,
+				req.reservationId,
+				req.actualCostUsd,
+				SpendControlBudgetService.DEFAULT_TENANT_BUDGET_USD
+			);
+		}
+
+		// Fallback for test environments without DO binding
 		const kv = (env as unknown as { VibecoderStore?: KVNamespace }).VibecoderStore;
 		const tenantKey = `spend:tenant:${req.tenantId}:balance`;
 

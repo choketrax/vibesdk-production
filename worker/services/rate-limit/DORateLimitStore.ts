@@ -234,4 +234,118 @@ export class DORateLimitStore extends DurableObject<Env> {
             lastCleanup: this.state.lastCleanup
         });
     }
+
+    /**
+     * Transactional Durable Object Webhook Deduplication.
+     * Guarantees atomic mutual exclusion across concurrent deliveries.
+     */
+    async checkAndMarkDelivery(deliveryId: string, _ttlMs: number = 86400000): Promise<{ isDuplicate: boolean; firstSeen: number }> {
+        const now = Date.now();
+        const key = `delivery:${deliveryId}`;
+        const existing = await this.ctx.storage.get<number>(key);
+        if (existing) {
+            return { isDuplicate: true, firstSeen: existing };
+        }
+        await this.ctx.storage.put(key, now);
+        return { isDuplicate: false, firstSeen: now };
+    }
+
+    /**
+     * Transactional Spend Control Pack Budget Reservation.
+     */
+    async reserveBudget(
+        tenantId: string,
+        _taskId: string,
+        maxCostUsd: number,
+        ceilingUsd: number = 10.0
+    ): Promise<{
+        success: boolean;
+        reservationId: string;
+        reservedUsd: number;
+        remainingBudgetUsd: number;
+        error?: string;
+    }> {
+        const now = Date.now();
+        const balanceKey = `spend:${tenantId}:spent`;
+        const reservationsKey = `spend:${tenantId}:reservations`;
+
+        const currentSpent = (await this.ctx.storage.get<number>(balanceKey)) || 0;
+        const reservations = (await this.ctx.storage.get<Record<string, number>>(reservationsKey)) || {};
+
+        const totalReserved = Object.values(reservations).reduce((sum, val) => sum + val, 0);
+
+        if (currentSpent + totalReserved + maxCostUsd > ceilingUsd) {
+            return {
+                success: false,
+                reservationId: '',
+                reservedUsd: 0,
+                remainingBudgetUsd: Math.max(0, ceilingUsd - currentSpent - totalReserved),
+                error: `Spend control policy violation: Budget limit ($${ceilingUsd.toFixed(2)}) exceeded for tenant ${tenantId}. Spent: $${currentSpent.toFixed(4)}, active reservations: $${totalReserved.toFixed(4)}, requested: $${maxCostUsd.toFixed(4)}.`,
+            };
+        }
+
+        const reservationId = `res_${now}_${Math.random().toString(36).substring(2, 9)}`;
+        reservations[reservationId] = maxCostUsd;
+
+        await this.ctx.storage.put(reservationsKey, reservations);
+
+        return {
+            success: true,
+            reservationId,
+            reservedUsd: maxCostUsd,
+            remainingBudgetUsd: ceilingUsd - (currentSpent + totalReserved + maxCostUsd),
+        };
+    }
+
+    /**
+     * Transactional Spend Control Pack Budget Settlement.
+     */
+    async settleBudget(
+        tenantId: string,
+        reservationId: string,
+        actualCostUsd: number,
+        ceilingUsd: number = 10.0
+    ): Promise<{
+        success: boolean;
+        settledUsd: number;
+        totalSpentUsd: number;
+        remainingBudgetUsd: number;
+    }> {
+        const balanceKey = `spend:${tenantId}:spent`;
+        const reservationsKey = `spend:${tenantId}:reservations`;
+
+        let currentSpent = (await this.ctx.storage.get<number>(balanceKey)) || 0;
+        const reservations = (await this.ctx.storage.get<Record<string, number>>(reservationsKey)) || {};
+
+        delete reservations[reservationId];
+        currentSpent += actualCostUsd;
+
+        await this.ctx.storage.put(balanceKey, currentSpent);
+        await this.ctx.storage.put(reservationsKey, reservations);
+
+        const totalReserved = Object.values(reservations).reduce((sum, val) => sum + val, 0);
+
+        return {
+            success: true,
+            settledUsd: actualCostUsd,
+            totalSpentUsd: currentSpent,
+            remainingBudgetUsd: Math.max(0, ceilingUsd - currentSpent - totalReserved),
+        };
+    }
+
+    /**
+     * Transactional Spend Control Pack Budget Release.
+     */
+    async releaseBudget(
+        tenantId: string,
+        reservationId: string,
+        ceilingUsd: number = 10.0
+    ): Promise<{
+        success: boolean;
+        settledUsd: number;
+        totalSpentUsd: number;
+        remainingBudgetUsd: number;
+    }> {
+        return this.settleBudget(tenantId, reservationId, 0, ceilingUsd);
+    }
 }

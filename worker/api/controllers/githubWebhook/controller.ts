@@ -138,6 +138,14 @@ export async function checkAndMarkDurableDelivery(
 	deliveryId: string
 ): Promise<boolean> {
 	if (!deliveryId) return false;
+
+	// Transactional Durable Object storage check (strong serialization & mutual exclusion)
+	if (env.DORateLimitStore) {
+		const stub = (env.DORateLimitStore as any).getByName('webhook:deliveries');
+		const result = await stub.checkAndMarkDelivery(deliveryId);
+		return result.isDuplicate;
+	}
+
 	const kv = (env as unknown as { VibecoderStore?: KVNamespace }).VibecoderStore;
 	if (kv) {
 		const key = `webhook:delivery:${deliveryId}`;
@@ -196,6 +204,7 @@ export class GitHubWebhookController extends BaseController {
 				event,
 				deliveryId,
 				actionablePrompt: null,
+				budgetReservation: null,
 				message: 'Duplicate delivery already processed',
 			});
 		}
