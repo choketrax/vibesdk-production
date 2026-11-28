@@ -58,6 +58,11 @@ describe('GitHub Agentic End-to-End Issue-to-Pull-Request Workflow', () => {
 				event: string;
 				deliveryId: string;
 				actionablePrompt: string;
+				budgetReservation?: {
+					reservationId: string;
+					reservedUsd: number;
+					remainingBudgetUsd: number;
+				};
 			};
 		};
 		const data = body.data;
@@ -66,6 +71,8 @@ describe('GitHub Agentic End-to-End Issue-to-Pull-Request Workflow', () => {
 		expect(data.deliveryId).toBe('delivery-uuid-999');
 		expect(data.actionablePrompt).toContain('Investigate GitHub issue #101');
 		expect(data.actionablePrompt).toContain('Implement IndexNow submission endpoint');
+		expect(data.budgetReservation).toBeDefined();
+		expect(data.budgetReservation?.reservedUsd).toBe(0.5);
 	});
 
 	it('2. Actor Authorization & Tenant Scoping Verification', () => {
@@ -285,5 +292,126 @@ describe('GitHub Agentic End-to-End Issue-to-Pull-Request Workflow', () => {
 		// Verify triage workflow requires explicit `fix-with-vibe` authorization label gate
 		const triageWorkflow = workflows.find((w) => w.path.includes('issue-triage'))?.content ?? '';
 		expect(triageWorkflow).toContain('fix-with-vibe');
+	});
+
+	it('10. Unauthorized GitHub Actor is Rejected with 403', async () => {
+		const secret = 'webhook-secret-actor-check';
+		const rawPayload = JSON.stringify({
+			action: 'opened',
+			repository: { full_name: 'companykick/seo-platform' },
+			sender: { login: 'unauthorized-external-actor' },
+			issue: { number: 103, title: 'Malicious actor request', labels: [{ name: 'fix-with-vibe' }] },
+		});
+
+		const encoder = new TextEncoder();
+		const key = await crypto.subtle.importKey(
+			'raw',
+			encoder.encode(secret),
+			{ name: 'HMAC', hash: 'SHA-256' },
+			false,
+			['sign']
+		);
+		const sigBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(rawPayload));
+		const hexSig = Array.from(new Uint8Array(sigBuffer))
+			.map((b) => b.toString(16).padStart(2, '0'))
+			.join('');
+
+		const req = new Request('https://appgen.companykick.com/api/webhooks/github', {
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/json',
+				'X-GitHub-Event': 'issues',
+				'X-GitHub-Delivery': 'delivery-unauth-actor-1',
+				'X-Hub-Signature-256': `sha256=${hexSig}`,
+			},
+			body: rawPayload,
+		});
+
+		const env = {
+			GITHUB_WEBHOOK_SECRET: secret,
+			ALLOWED_GITHUB_ACTORS: 'operator-ck,choketrax',
+		} as unknown as Env;
+
+		const res = await GitHubWebhookController.handleWebhook(req, env, {} as ExecutionContext, {} as any);
+		expect(res.status).toBe(403);
+		const body = (await res.json()) as { error?: { message?: string } };
+		expect(body.error?.message).toContain('Unauthorized GitHub actor: unauthorized-external-actor');
+	});
+
+	it('11. Agentic Workflow Lock File Compilation and Explicit Authorization Gate', async () => {
+		const { generateAgenticWorkflowFiles, injectAgenticWorkflowsIntoMemFS } = await import(
+			'../../worker/services/github/agenticWorkflows'
+		);
+		const { MemFS } = await import('../../worker/agents/git/memfs');
+
+		// 1. Lock file compilation
+		const files = generateAgenticWorkflowFiles({
+			enableCodeReviewAgent: true,
+			enableIssueTriageAgent: true,
+			enableCloudflareDeploy: true,
+		});
+		const lockFile = files.find((f) => f.path.includes('vibe-agentic.lock'));
+		expect(lockFile).toBeDefined();
+		expect(lockFile?.content).toContain('# VibeSDK Agentic Workflow Lock File');
+		expect(lockFile?.content).toContain('version = 1');
+		expect(lockFile?.content).toContain('.github/workflows/vibe-code-review.md');
+
+		// 2. Explicit authorization gate
+		const memfs = new MemFS();
+		await expect(
+			injectAgenticWorkflowsIntoMemFS(memfs, { requireAuthorization: true, authorized: false })
+		).rejects.toThrow('Explicit operator authorization required');
+
+		const written = await injectAgenticWorkflowsIntoMemFS(memfs, {
+			requireAuthorization: true,
+			authorized: true,
+		});
+		expect(written.length).toBeGreaterThanOrEqual(4);
+	});
+
+	it('12. Spend Control Pack Budget Reservation, Enforcement, and Settlement Lifecycle', async () => {
+		const { SpendControlBudgetService } = await import(
+			'../../worker/services/spend-control/budgetService'
+		);
+
+		const fakeKVStore = new Map<string, string>();
+		const mockKV = {
+			get: async (k: string) => fakeKVStore.get(k) ?? null,
+			put: async (k: string, v: string) => fakeKVStore.set(k, v),
+			delete: async (k: string) => fakeKVStore.delete(k),
+		} as unknown as KVNamespace;
+
+		const env = { VibecoderStore: mockKV } as unknown as Env;
+		const tenantId = 'tenant-enterprise-ck';
+
+		// 1. Reserve budget
+		const res1 = await SpendControlBudgetService.reserveBudget(env, {
+			tenantId,
+			taskId: 'task-001',
+			maxCostUsd: 2.5,
+		});
+		expect(res1.success).toBe(true);
+		expect(res1.reservedUsd).toBe(2.5);
+		expect(res1.remainingBudgetUsd).toBe(7.5);
+
+		// 2. Settle budget on actual cost
+		const settlement = await SpendControlBudgetService.settleBudget(env, {
+			tenantId,
+			reservationId: res1.reservationId,
+			actualCostUsd: 0.042,
+		});
+		expect(settlement.success).toBe(true);
+		expect(settlement.settledUsd).toBe(0.042);
+		expect(settlement.totalSpentUsd).toBe(0.042);
+
+		// 3. Exceeded budget enforcement
+		fakeKVStore.set(`spend:tenant:${tenantId}:balance`, '9.90');
+		const res2 = await SpendControlBudgetService.reserveBudget(env, {
+			tenantId,
+			taskId: 'task-002',
+			maxCostUsd: 0.5,
+		});
+		expect(res2.success).toBe(false);
+		expect(res2.error).toContain('Spend control policy violation: Budget limit');
 	});
 });

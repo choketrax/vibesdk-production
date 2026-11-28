@@ -125,6 +125,7 @@ export async function callGitHubMcp(
 				params,
 			}),
 			signal: controller.signal,
+			redirect: 'error',
 		});
 
 		const rawText = await response.text();

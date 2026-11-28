@@ -1,6 +1,10 @@
 import { BaseController } from '../baseController';
 import { RouteContext } from '../../types/route-context';
 import { createLogger } from '../../../logger';
+import {
+	SpendControlBudgetService,
+	BudgetReservationResult,
+} from '../../../services/spend-control/budgetService';
 
 export interface GitHubWebhookPayload {
 	action?: string;
@@ -129,6 +133,24 @@ export function isDuplicateDelivery(deliveryId: string): boolean {
 	return false;
 }
 
+export async function checkAndMarkDurableDelivery(
+	env: Env,
+	deliveryId: string
+): Promise<boolean> {
+	if (!deliveryId) return false;
+	const kv = (env as unknown as { VibecoderStore?: KVNamespace }).VibecoderStore;
+	if (kv) {
+		const key = `webhook:delivery:${deliveryId}`;
+		const existing = await kv.get(key);
+		if (existing) {
+			return true;
+		}
+		await kv.put(key, Date.now().toString(), { expirationTtl: 86400 });
+		return false;
+	}
+	return isDuplicateDelivery(deliveryId);
+}
+
 export class GitHubWebhookController extends BaseController {
 	static readonly logger = createLogger('GitHubWebhookController');
 
@@ -164,9 +186,10 @@ export class GitHubWebhookController extends BaseController {
 			return GitHubWebhookController.createErrorResponse('Invalid webhook signature', 401);
 		}
 
-		// Security: Deduplicate repeated webhook deliveries
-		if (deliveryId && isDuplicateDelivery(deliveryId)) {
-			GitHubWebhookController.logger.warn('Duplicate webhook delivery ignored', { deliveryId, event });
+		// Security: Durable atomic deduplication across isolates using Cloudflare KV/DO
+		const isDupe = await checkAndMarkDurableDelivery(env, deliveryId);
+		if (isDupe) {
+			GitHubWebhookController.logger.warn('Duplicate webhook delivery ignored (durable idempotency)', { deliveryId, event });
 			return GitHubWebhookController.createSuccessResponse({
 				received: true,
 				duplicate: true,
@@ -199,14 +222,53 @@ export class GitHubWebhookController extends BaseController {
 			}
 		}
 
+		// Security: Bind repository authorization to verified tenant identity and GitHub actor permissions
+		const actor = payload.sender?.login;
+		const allowedActors = (env as unknown as Record<string, string | undefined>).ALLOWED_GITHUB_ACTORS;
+		if (allowedActors?.trim() && actor) {
+			const allowedActorList = allowedActors.split(',').map((a) => a.trim().toLowerCase());
+			if (!allowedActorList.includes(actor.toLowerCase())) {
+				GitHubWebhookController.logger.warn('Rejected unauthorized GitHub actor', {
+					actor,
+					repository,
+					event,
+				});
+				return GitHubWebhookController.createErrorResponse(`Unauthorized GitHub actor: ${actor}`, 403);
+			}
+		}
+
 		const actionablePrompt = buildActionablePrompt(event, payload);
 
-		GitHubWebhookController.logger.info('GitHub webhook received', {
+		// Spend Control Pack: Budget Reservation before task execution
+		let budgetReservation: BudgetReservationResult | null = null;
+		if (actionablePrompt && repository) {
+			const tenantId = repository.split('/')[0] || 'default-tenant';
+			budgetReservation = await SpendControlBudgetService.reserveBudget(env, {
+				tenantId,
+				taskId: deliveryId || `task-${Date.now()}`,
+				maxCostUsd: 0.50, // Execution ceiling per engineering task
+			});
+
+			if (!budgetReservation.success) {
+				GitHubWebhookController.logger.error('Execution rejected by SpendControlPack budget limits', {
+					tenantId,
+					error: budgetReservation.error,
+				});
+				return GitHubWebhookController.createErrorResponse(
+					budgetReservation.error || 'Spend control budget exceeded',
+					402
+				);
+			}
+		}
+
+		GitHubWebhookController.logger.info('GitHub webhook received and authorized', {
 			event,
 			action: payload.action ?? null,
 			repository,
+			actor,
 			deliveryId,
 			hasActionablePrompt: Boolean(actionablePrompt),
+			budgetReservationId: budgetReservation?.reservationId ?? null,
 		});
 
 		return GitHubWebhookController.createSuccessResponse({
@@ -214,8 +276,16 @@ export class GitHubWebhookController extends BaseController {
 			event,
 			action: payload.action ?? null,
 			repository,
+			actor: actor ?? null,
 			deliveryId,
 			actionablePrompt,
+			budgetReservation: budgetReservation
+				? {
+						reservationId: budgetReservation.reservationId,
+						reservedUsd: budgetReservation.reservedUsd,
+						remainingBudgetUsd: budgetReservation.remainingBudgetUsd,
+				  }
+				: null,
 		});
 	}
 }

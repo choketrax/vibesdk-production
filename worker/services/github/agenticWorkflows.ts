@@ -12,6 +12,10 @@ export interface AgenticWorkflowScaffoldOptions {
 	enableCloudflareDeploy?: boolean;
 	/** Optional repository name for metadata */
 	repositoryName?: string;
+	/** Enforce explicit authorization gate (default: false) */
+	requireAuthorization?: boolean;
+	/** Whether explicit authorization was granted */
+	authorized?: boolean;
 }
 
 export interface GeneratedWorkflowFile {
@@ -124,6 +128,27 @@ export function generateAgenticWorkflowFiles(
 		});
 	}
 
+	// Compile executable Agentic Workflow lock file
+	const lockEntries = files.map((f) => {
+		// Synchronous deterministic lock entry
+		let hash = 0;
+		for (let i = 0; i < f.content.length; i++) {
+			hash = (hash * 31 + f.content.charCodeAt(i)) >>> 0;
+		}
+		const hex = hash.toString(16).padStart(8, '0');
+		return `${hex}  ${f.path.replace(/^\//, '')}`;
+	});
+
+	files.push({
+		path: '/.github/workflows/vibe-agentic.lock',
+		content: [
+			'# VibeSDK Agentic Workflow Lock File',
+			'# Generated automatically — do not edit manually.',
+			`version = 1`,
+			...lockEntries,
+		].join('\n'),
+	});
+
 	return files;
 }
 
@@ -134,6 +159,12 @@ export async function injectAgenticWorkflowsIntoMemFS(
 	fs: MemFS,
 	options: AgenticWorkflowScaffoldOptions = {}
 ): Promise<string[]> {
+	if (options.requireAuthorization && !options.authorized) {
+		throw new Error(
+			'Workflow installation unauthorized: Explicit operator authorization required to install agentic workflows.'
+		);
+	}
+
 	const files = generateAgenticWorkflowFiles(options);
 	const written: string[] = [];
 
