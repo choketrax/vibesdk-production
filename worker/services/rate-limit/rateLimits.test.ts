@@ -41,7 +41,7 @@ describe('RateLimitService.enforceLLMCallsRateLimit', () => {
 
 		expect(increment).toHaveBeenCalledWith(
 			'platform:llmCalls:user:user-1',
-			expect.objectContaining({ limit: 200, period: 86_400 }),
+			expect.objectContaining({ limit: 2000, period: 86_400 }),
 			2,
 		);
 	});

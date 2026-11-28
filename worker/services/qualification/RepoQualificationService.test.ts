@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('cloudflare:workers', () => ({ env: {} }));
+vi.mock('../github/GitHubService', () => ({ GitHubService: {} }));
 
 import { RepoQualificationService } from './RepoQualificationService';
 import { sanitizeImportedPackageJson } from '../github/RepoImportService';
