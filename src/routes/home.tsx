@@ -134,7 +134,13 @@ export default function Home() {
 			return;
 		}
 
-		const encodedQuery = encodeURIComponent(query);
+		const isLargeQuery = query.length > 2000;
+		if (isLargeQuery && typeof window !== 'undefined') {
+			try {
+				sessionStorage.setItem('vibesdk_pending_query', query);
+			} catch {}
+		}
+
 		const encodedMode = encodeURIComponent(mode);
 		const behaviorParam =
 			mode === 'app'
@@ -146,7 +152,8 @@ export default function Home() {
 			images.length > 0
 				? `&images=${encodeURIComponent(JSON.stringify(images))}`
 				: '';
-		const intendedUrl = `/chat/new?query=${encodedQuery}&projectType=${encodedMode}${behaviorParam}${imageParam}`;
+		const queryParam = isLargeQuery ? '' : `query=${encodeURIComponent(query)}&`;
+		const intendedUrl = `/chat/new?${queryParam}projectType=${encodedMode}${behaviorParam}${imageParam}`;
 
 		if (
 			!requireAuth({
@@ -176,7 +183,7 @@ export default function Home() {
 		// User is already authenticated, navigate immediately. Mark the
 		// navigation as in-app so the chat session can auto-start without the
 		// external-link confirmation gate.
-		navigate(intendedUrl, { state: { fromPrompt: true } });
+		navigate(intendedUrl, { state: { fromPrompt: true, query } });
 		// Clear images after navigation
 		clearImages();
 	};

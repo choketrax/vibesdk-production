@@ -121,7 +121,18 @@ function ChatSession() {
 
 	const [searchParams] = useSearchParams();
 	const location = useLocation();
-	const userQuery = searchParams.get('query');
+	const locationQuery = (location.state as { query?: string } | null)?.query;
+	const [storedQuery] = useState(() => {
+		if (typeof window !== 'undefined') {
+			const q = sessionStorage.getItem('vibesdk_pending_query');
+			if (q) {
+				sessionStorage.removeItem('vibesdk_pending_query');
+				return q;
+			}
+		}
+		return null;
+	});
+	const userQuery = locationQuery || storedQuery || searchParams.get('query');
 	const urlProjectType = searchParams.get('projectType') || 'app';
 	const urlBehaviorType = searchParams.get(
 		'behaviorType',
