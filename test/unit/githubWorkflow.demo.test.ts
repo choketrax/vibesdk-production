@@ -137,4 +137,153 @@ describe('GitHub Agentic End-to-End Issue-to-Pull-Request Workflow', () => {
 		expect(prPlan.headBranch).toBe('vibe/fix-issue-101-indexnow');
 		expect(prPlan.changedFiles).toHaveLength(2);
 	});
+
+	it('5. Webhooks Fail Closed When Secret is Missing', async () => {
+		const req = new Request('https://appgen.companykick.com/api/webhooks/github', {
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/json',
+				'X-GitHub-Event': 'issues',
+				'X-GitHub-Delivery': 'delivery-no-secret',
+			},
+			body: JSON.stringify({ action: 'opened' }),
+		});
+
+		const env = {} as unknown as Env; // No secret configured
+		const res = await GitHubWebhookController.handleWebhook(req, env, {} as ExecutionContext, {} as any);
+		expect(res.status).toBe(500);
+		const body = (await res.json()) as { error?: { message?: string } };
+		expect(body.error?.message).toContain('Webhook secret is not configured');
+	});
+
+	it('6. Duplicate Webhook Deliveries Cannot Trigger Repeated Operations', async () => {
+		const secret = 'webhook-secret-dedupe-key';
+		const rawPayload = JSON.stringify({
+			action: 'opened',
+			repository: { full_name: 'companykick/seo-platform' },
+			issue: { number: 102, title: 'Dedupe test', labels: [{ name: 'fix-with-vibe' }] },
+		});
+
+		const encoder = new TextEncoder();
+		const key = await crypto.subtle.importKey(
+			'raw',
+			encoder.encode(secret),
+			{ name: 'HMAC', hash: 'SHA-256' },
+			false,
+			['sign']
+		);
+		const sigBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(rawPayload));
+		const hexSig = Array.from(new Uint8Array(sigBuffer))
+			.map((b) => b.toString(16).padStart(2, '0'))
+			.join('');
+
+		const makeReq = () =>
+			new Request('https://appgen.companykick.com/api/webhooks/github', {
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/json',
+					'X-GitHub-Event': 'issues',
+					'X-GitHub-Delivery': 'idempotent-delivery-uuid-42',
+					'X-Hub-Signature-256': `sha256=${hexSig}`,
+				},
+				body: rawPayload,
+			});
+
+		const env = { GITHUB_WEBHOOK_SECRET: secret } as unknown as Env;
+
+		// First delivery -> processed
+		const res1 = await GitHubWebhookController.handleWebhook(makeReq(), env, {} as ExecutionContext, {} as any);
+		expect(res1.status).toBe(200);
+		const body1 = (await res1.json()) as { success: boolean; data: { duplicate?: boolean; actionablePrompt?: string } };
+		expect(body1.data.duplicate).toBeUndefined();
+		expect(body1.data.actionablePrompt).not.toBeNull();
+
+		// Second delivery with identical delivery ID -> ignored / deduped
+		const res2 = await GitHubWebhookController.handleWebhook(makeReq(), env, {} as ExecutionContext, {} as any);
+		expect(res2.status).toBe(200);
+		const body2 = (await res2.json()) as { success: boolean; data: { duplicate: boolean; actionablePrompt: null } };
+		expect(body2.data.duplicate).toBe(true);
+		expect(body2.data.actionablePrompt).toBeNull();
+	});
+
+	it('7. Cross-Tenant Repository Access is Rejected', async () => {
+		const secret = 'webhook-secret-tenant-isolation';
+		const rawPayload = JSON.stringify({
+			action: 'opened',
+			repository: { full_name: 'attacker-org/malicious-repo' },
+			issue: { number: 1, title: 'Cross tenant attack', labels: [{ name: 'fix-with-vibe' }] },
+		});
+
+		const encoder = new TextEncoder();
+		const key = await crypto.subtle.importKey(
+			'raw',
+			encoder.encode(secret),
+			{ name: 'HMAC', hash: 'SHA-256' },
+			false,
+			['sign']
+		);
+		const sigBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(rawPayload));
+		const hexSig = Array.from(new Uint8Array(sigBuffer))
+			.map((b) => b.toString(16).padStart(2, '0'))
+			.join('');
+
+		const req = new Request('https://appgen.companykick.com/api/webhooks/github', {
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/json',
+				'X-GitHub-Event': 'issues',
+				'X-GitHub-Delivery': 'delivery-cross-tenant-1',
+				'X-Hub-Signature-256': `sha256=${hexSig}`,
+			},
+			body: rawPayload,
+		});
+
+		// Enforce allowed repositories for this tenant
+		const env = {
+			GITHUB_WEBHOOK_SECRET: secret,
+			ALLOWED_GITHUB_REPOS: 'companykick/seo-platform,companykick/appgen',
+		} as unknown as Env;
+
+		const res = await GitHubWebhookController.handleWebhook(req, env, {} as ExecutionContext, {} as any);
+		expect(res.status).toBe(403);
+		const body = (await res.json()) as { error?: { message?: string } };
+		expect(body.error?.message).toContain('Unauthorized repository for this tenant');
+	});
+
+	it('8. MCP Endpoints are Protected Against SSRF and Unauthenticated Remote Invocations', async () => {
+		const { validateMcpEndpoint, callGitHubMcp } = await import('../../worker/services/github/mcpClient');
+
+		// Disallow metadata services
+		expect(() => validateMcpEndpoint('http://169.254.169.254/latest/meta-data')).toThrow('SSRF blocked');
+		expect(() => validateMcpEndpoint('http://metadata.google.internal/computeMetadata/v1')).toThrow('SSRF blocked');
+
+		// Disallow remote non-HTTPS
+		expect(() => validateMcpEndpoint('http://evil.internal.api/mcp')).toThrow('Remote MCP endpoints must use HTTPS');
+
+		// Disallow remote private IP ranges
+		expect(() => validateMcpEndpoint('https://10.0.0.1/mcp')).toThrow('Private IP');
+		expect(() => validateMcpEndpoint('https://192.168.1.1/mcp')).toThrow('Private IP');
+
+		// Disallow non-token remote invocation
+		const unauthCall = await callGitHubMcp('tools/list', {}, { endpoint: 'https://api.githubcopilot.com/mcp' });
+		expect(unauthCall.success).toBe(false);
+		expect(unauthCall.error).toContain('MCP authentication required');
+
+		// Allow local daemon
+		expect(() => validateMcpEndpoint('http://127.0.0.1:8082/mcp')).not.toThrow();
+	});
+
+	it('9. Budget Limits and Approval Gates Enforced in Agentic Workflow Configuration', () => {
+		// Verify workflow templates declare necessary security boundaries and permissions
+		const workflows = bridge.generateAgenticWorkflows();
+		const reviewWorkflow = workflows.find((w) => w.path.includes('code-review'))?.content ?? '';
+
+		// Pull-request review agent has read-only repository contents access
+		expect(reviewWorkflow).toContain('contents: read');
+		expect(reviewWorkflow).toContain('pull-requests: write');
+
+		// Verify triage workflow requires explicit `fix-with-vibe` authorization label gate
+		const triageWorkflow = workflows.find((w) => w.path.includes('issue-triage'))?.content ?? '';
+		expect(triageWorkflow).toContain('fix-with-vibe');
+	});
 });

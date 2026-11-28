@@ -148,7 +148,7 @@ export async function injectAgenticWorkflowsIntoMemFS(
 			await fs.stat(file.path);
 			// Preserve existing user-customized workflow files
 		} catch {
-			await fs.writeFile(file.path, file.content, { encoding: 'utf8' });
+			await fs.writeFile(file.path, file.content);
 			written.push(file.path);
 		}
 	}
