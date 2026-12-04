@@ -63,3 +63,13 @@ export type {
 	WebSocketMessageData,
 } from './protocol';
 
+export { VibeGitHubBridge } from './github';
+export type {
+	GitHubWebhookEventPayload,
+	GitHubMcpConnectionOptions,
+	GitHubMcpBridgeClient,
+	AgenticWorkflowExportOptions,
+	AgenticWorkflowFile,
+} from './github';
+
+

@@ -77,13 +77,13 @@
 		"binding": "BROWSER",
 		"remote": true
 	},
-    "dispatch_namespaces": [
-        {
-            "binding": "DISPATCHER",
-            "namespace": "vibesdk-staging-namespace",
-            "remote": true
-        }
-    ],
+    // "dispatch_namespaces": [
+    //     {
+    //         "binding": "DISPATCHER",
+    //         "namespace": "vibesdk-staging-namespace",
+    //         "remote": true
+    //     }
+    // ],
     "artifacts": [
         {
             "binding": "ARTIFACTS",
@@ -93,14 +93,14 @@
 	"containers": [
 		{
 			"class_name": "UserAppSandboxService",
-			"image": "./SandboxDockerfile",
+			"image": "docker.io/cloudflare/sandbox:0.12.13-python",
             // Altering max_instances value will have no effect. Please use the MAX_SANDBOX_INSTANCES var instead.
 			"max_instances": 10,
             // ATTENTION: Altering instance_type value will have no effect. Please use the SANDBOX_INSTANCE_TYPE var instead.
             "instance_type": {
-                "vcpu": 4,
+                "vcpu": 2,
                 "memory_mib": 8192,
-                "disk_mb": 10240
+                "disk_mb": 16000
             },
             "rollout_step_percentage": 100,
 			"ssh": {
@@ -112,7 +112,7 @@
 		{
 			"binding": "DB",
 			"database_name": "vibesdk-db-staging",
-			"database_id": "5c6e594f-1655-4f12-95e9-92f541255864",
+			"database_id": "7c04ce2f-3a67-4a4d-9dd5-1bd4a9f76702",
 			"migrations_dir": "migrations",
 			"remote": true
 		}
@@ -160,7 +160,7 @@
     "kv_namespaces": [
         {
             "binding": "VibecoderStore",
-            "id": "e9367b2dce4740659642116c37bb052c",
+            "id": "b6e991b3b860472081eae771cc513c3d",
             "remote": true
         }
     ],
@@ -197,17 +197,17 @@
             "tag": "v6"
         }
 	],
-	"routes": [
-        {
-            "pattern": "staging.build.cloudflare.dev",
-            "custom_domain": true
-        },
-        {
-            "pattern": "*staging.build.cloudflare.dev/*",
-            "custom_domain": false,
-            "zone_id": "f14aecaf571802180f79dcba9a8d34c3"
-        }
-    ],
+	// "routes": [
+    //     {
+    //         "pattern": "staging.build.cloudflare.dev",
+    //         "custom_domain": true
+    //     },
+    //     {
+    //         "pattern": "*staging.build.cloudflare.dev/*",
+    //         "custom_domain": false,
+    //         "zone_id": "f14aecaf571802180f79dcba9a8d34c3"
+    //     }
+    // ],
 	"vars": {
         "TEMPLATES_REPOSITORY": "https://github.com/cloudflare/vibesdk-templates",
         "DISPATCH_NAMESPACE": "vibesdk-staging-namespace",
@@ -229,12 +229,12 @@
             },
             "version": "1.0.0"
         },
-        "CUSTOM_DOMAIN": "staging.build.cloudflare.dev",
-        "CUSTOM_PREVIEW_DOMAIN": "staging.build.cloudflare.dev",
+        "CUSTOM_DOMAIN": "vibesdk-staging.dl-56e.workers.dev",
+        "CUSTOM_PREVIEW_DOMAIN": "vibesdk-staging.dl-56e.workers.dev",
         "MAX_SANDBOX_INSTANCES": "10",
         "SANDBOX_INSTANCE_TYPE": "standard-3",
         "ENVIRONMENT": "staging"
     },
-	"workers_dev": false,
+	"workers_dev": true,
 	"preview_urls": false
 }

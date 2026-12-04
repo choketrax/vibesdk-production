@@ -28,6 +28,9 @@ const SKIP_DIR_PREFIXES = ['.git/', '.github/workflows/', 'node_modules/', 'dist
 
 function stripZipRootPrefix(rawPath: string): string {
 	const normalized = rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
+	if (normalized.split('/').some((seg) => seg === '..')) {
+		return '';
+	}
 	const slashIdx = normalized.indexOf('/');
 	return slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized;
 }
@@ -35,6 +38,9 @@ function stripZipRootPrefix(rawPath: string): string {
 function shouldSkipPath(path: string): boolean {
 	if (!path || path.endsWith('/')) return true;
 	const lower = path.toLowerCase();
+	if (lower.split('/').some((seg) => seg === '..')) {
+		return true;
+	}
 	if (SKIP_DIR_PREFIXES.some((prefix) => lower.startsWith(prefix) || lower.includes(`/${prefix}`))) {
 		return true;
 	}

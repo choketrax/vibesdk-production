@@ -1,10 +1,10 @@
-import { describe, it, expect, mock } from 'bun:test';
+import { describe, it, expect, vi } from 'vitest';
 import { runHarness, installHubCli } from './executor';
 import type { BaseSandboxService } from '../sandbox/BaseSandboxService';
 
 describe('CLI-Anything Sandbox Routing', () => {
 	it('should route execution through sandboxService when provided', async () => {
-		const mockExecuteCommands = mock(async (instanceId: string, commands: string[], timeout?: number) => {
+		const mockExecuteCommands = vi.fn(async (instanceId: string, commands: string[], timeout?: number) => {
 			const cmd = commands[0] || '';
 			if (cmd.includes('which python3')) {
 				return {
@@ -59,7 +59,7 @@ describe('CLI-Anything Sandbox Routing', () => {
 	});
 
 	it('should route installation through sandboxService when provided', async () => {
-		const mockExecuteCommands = mock(async (instanceId: string, commands: string[], timeout?: number) => {
+		const mockExecuteCommands = vi.fn(async (instanceId: string, commands: string[], timeout?: number) => {
 			const cmd = commands[0] || '';
 			if (cmd.includes('which python3')) {
 				return {

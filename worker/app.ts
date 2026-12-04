@@ -47,6 +47,12 @@ export function createApp(env: Env): Hono<AppEnv> {
         if (upgradeHeader?.toLowerCase() === 'websocket') {
             return next();
         }
+
+        // Webhook endpoints are authenticated cryptographically via HMAC signatures; skip browser CSRF cookie check
+        const requestUrl = new URL(c.req.url);
+        if (requestUrl.pathname.startsWith('/api/webhooks/')) {
+            return next();
+        }
         
         try {
             // Handle GET requests - establish CSRF token if needed

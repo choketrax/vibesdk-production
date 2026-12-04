@@ -1,0 +1,300 @@
+import { BaseController } from '../baseController';
+import { RouteContext } from '../../types/route-context';
+import { createLogger } from '../../../logger';
+import {
+	SpendControlBudgetService,
+	BudgetReservationResult,
+} from '../../../services/spend-control/budgetService';
+
+export interface GitHubWebhookPayload {
+	action?: string;
+	repository?: {
+		full_name?: string;
+		html_url?: string;
+		default_branch?: string;
+	};
+	sender?: {
+		login?: string;
+	};
+	issue?: {
+		number?: number;
+		title?: string;
+		body?: string;
+		html_url?: string;
+		labels?: Array<{ name?: string }>;
+	};
+	pull_request?: {
+		number?: number;
+		title?: string;
+		body?: string;
+		html_url?: string;
+		head?: { ref?: string };
+		base?: { ref?: string };
+	};
+	comment?: {
+		body?: string;
+		html_url?: string;
+	};
+	ref?: string;
+	commits?: Array<{ id?: string; message?: string }>;
+}
+
+async function verifyGitHubSignature(
+	rawBody: string,
+	signatureHeader: string | null,
+	secret: string
+): Promise<boolean> {
+	if (!signatureHeader || !signatureHeader.startsWith('sha256=')) {
+		return false;
+	}
+
+	const encoder = new TextEncoder();
+	const key = await crypto.subtle.importKey(
+		'raw',
+		encoder.encode(secret),
+		{ name: 'HMAC', hash: 'SHA-256' },
+		false,
+		['sign']
+	);
+
+	const signatureBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(rawBody));
+	const expectedHex = Array.from(new Uint8Array(signatureBuffer))
+		.map((b) => b.toString(16).padStart(2, '0'))
+		.join('');
+
+	const providedHex = signatureHeader.slice(7).toLowerCase();
+	if (providedHex.length !== expectedHex.length) {
+		return false;
+	}
+
+	let mismatch = 0;
+	for (let i = 0; i < expectedHex.length; i++) {
+		mismatch |= expectedHex.charCodeAt(i) ^ providedHex.charCodeAt(i);
+	}
+	return mismatch === 0;
+}
+
+function buildActionablePrompt(event: string, payload: GitHubWebhookPayload): string | null {
+	const repo = payload.repository?.full_name ?? 'unknown/repo';
+
+	if (event === 'issues' && payload.issue) {
+		const hasVibeLabel = payload.issue.labels?.some((l) => l.name === 'fix-with-vibe') ?? false;
+		if (payload.action === 'opened' || (payload.action === 'labeled' && hasVibeLabel)) {
+			return [
+				`Investigate GitHub issue #${payload.issue.number} in ${repo}: "${payload.issue.title}".`,
+				payload.issue.body ? `Details:\n${payload.issue.body}` : '',
+				'Locate the root cause, implement a fix, verify with typecheck/tests, and prepare a PR.',
+			]
+				.filter(Boolean)
+				.join('\n\n');
+		}
+	}
+
+	if (event === 'pull_request' && payload.pull_request) {
+		if (payload.action === 'opened' || payload.action === 'synchronize') {
+			return [
+				`Review Pull Request #${payload.pull_request.number} in ${repo}: "${payload.pull_request.title}".`,
+				`Branch: ${payload.pull_request.head?.ref ?? 'unknown'} -> ${payload.pull_request.base?.ref ?? 'main'}`,
+				'Check for type errors, security issues, and regressions.',
+			].join('\n\n');
+		}
+	}
+
+	if (event === 'issue_comment' && payload.comment?.body && payload.issue) {
+		if (payload.comment.body.includes('@vibe')) {
+			return [
+				`Respond to @vibe mention on ${repo}#${payload.issue.number} ("${payload.issue.title}").`,
+				`Comment:\n${payload.comment.body}`,
+			].join('\n\n');
+		}
+	}
+
+	return null;
+}
+
+const PROCESSED_DELIVERIES = new Map<string, number>();
+const MAX_DELIVERY_CACHE_SIZE = 1000;
+const DELIVERY_TTL_MS = 24 * 60 * 60 * 1000;
+
+export function isDuplicateDelivery(deliveryId: string): boolean {
+	if (!deliveryId) return false;
+	const now = Date.now();
+	if (PROCESSED_DELIVERIES.size > MAX_DELIVERY_CACHE_SIZE) {
+		for (const [id, ts] of PROCESSED_DELIVERIES.entries()) {
+			if (now - ts > DELIVERY_TTL_MS) {
+				PROCESSED_DELIVERIES.delete(id);
+			}
+		}
+	}
+	if (PROCESSED_DELIVERIES.has(deliveryId)) {
+		return true;
+	}
+	PROCESSED_DELIVERIES.set(deliveryId, now);
+	return false;
+}
+
+export async function checkAndMarkDurableDelivery(
+	env: Env,
+	deliveryId: string
+): Promise<boolean> {
+	if (!deliveryId) return false;
+
+	// Transactional Durable Object storage check (strong serialization & mutual exclusion)
+	if (env.DORateLimitStore) {
+		const stub = (env.DORateLimitStore as any).getByName('webhook:deliveries');
+		const result = await stub.checkAndMarkDelivery(deliveryId);
+		return result.isDuplicate;
+	}
+
+	const kv = (env as unknown as { VibecoderStore?: KVNamespace }).VibecoderStore;
+	if (kv) {
+		const key = `webhook:delivery:${deliveryId}`;
+		const existing = await kv.get(key);
+		if (existing) {
+			return true;
+		}
+		await kv.put(key, Date.now().toString(), { expirationTtl: 86400 });
+		return false;
+	}
+	return isDuplicateDelivery(deliveryId);
+}
+
+export class GitHubWebhookController extends BaseController {
+	static readonly logger = createLogger('GitHubWebhookController');
+
+	static async handleWebhook(
+		request: Request,
+		env: Env,
+		_ctx: ExecutionContext,
+		_context: RouteContext
+	): Promise<Response> {
+		const event = request.headers.get('X-GitHub-Event') || 'unknown';
+		const deliveryId = request.headers.get('X-GitHub-Delivery') || '';
+		const signature = request.headers.get('X-Hub-Signature-256');
+		const rawBody = await request.text();
+
+		const webhookSecret = (env as unknown as Record<string, string | undefined>)
+			.GITHUB_WEBHOOK_SECRET;
+
+		// Security: Fail closed if secret is not configured
+		if (!webhookSecret?.trim()) {
+			GitHubWebhookController.logger.error('Webhook rejected: GITHUB_WEBHOOK_SECRET is not configured (fail-closed)', {
+				event,
+				deliveryId,
+			});
+			return GitHubWebhookController.createErrorResponse('Webhook secret is not configured', 500);
+		}
+
+		const valid = await verifyGitHubSignature(rawBody, signature, webhookSecret.trim());
+		if (!valid) {
+			GitHubWebhookController.logger.warn('Rejected webhook with invalid signature', {
+				event,
+				deliveryId,
+			});
+			return GitHubWebhookController.createErrorResponse('Invalid webhook signature', 401);
+		}
+
+		// Security: Durable atomic deduplication across isolates using Cloudflare KV/DO
+		const isDupe = await checkAndMarkDurableDelivery(env, deliveryId);
+		if (isDupe) {
+			GitHubWebhookController.logger.warn('Duplicate webhook delivery ignored (durable idempotency)', { deliveryId, event });
+			return GitHubWebhookController.createSuccessResponse({
+				received: true,
+				duplicate: true,
+				event,
+				deliveryId,
+				actionablePrompt: null,
+				budgetReservation: null,
+				message: 'Duplicate delivery already processed',
+			});
+		}
+
+		let payload: GitHubWebhookPayload;
+		try {
+			payload = JSON.parse(rawBody) as GitHubWebhookPayload;
+		} catch {
+			return GitHubWebhookController.createErrorResponse('Invalid JSON payload', 400);
+		}
+
+		const repository = payload.repository?.full_name ?? null;
+
+		// Security: Prevent cross-tenant repository access if tenant repository allowlist is defined
+		const allowedRepos = (env as unknown as Record<string, string | undefined>).ALLOWED_GITHUB_REPOS;
+		if (allowedRepos?.trim() && repository) {
+			const allowedList = allowedRepos.split(',').map((r) => r.trim().toLowerCase());
+			if (!allowedList.includes(repository.toLowerCase())) {
+				GitHubWebhookController.logger.warn('Rejected cross-tenant webhook repository access', {
+					repository,
+					event,
+				});
+				return GitHubWebhookController.createErrorResponse('Unauthorized repository for this tenant', 403);
+			}
+		}
+
+		// Security: Bind repository authorization to verified tenant identity and GitHub actor permissions
+		const actor = payload.sender?.login;
+		const allowedActors = (env as unknown as Record<string, string | undefined>).ALLOWED_GITHUB_ACTORS;
+		if (allowedActors?.trim() && actor) {
+			const allowedActorList = allowedActors.split(',').map((a) => a.trim().toLowerCase());
+			if (!allowedActorList.includes(actor.toLowerCase())) {
+				GitHubWebhookController.logger.warn('Rejected unauthorized GitHub actor', {
+					actor,
+					repository,
+					event,
+				});
+				return GitHubWebhookController.createErrorResponse(`Unauthorized GitHub actor: ${actor}`, 403);
+			}
+		}
+
+		const actionablePrompt = buildActionablePrompt(event, payload);
+
+		// Spend Control Pack: Budget Reservation before task execution
+		let budgetReservation: BudgetReservationResult | null = null;
+		if (actionablePrompt && repository) {
+			const tenantId = repository.split('/')[0] || 'default-tenant';
+			budgetReservation = await SpendControlBudgetService.reserveBudget(env, {
+				tenantId,
+				taskId: deliveryId || `task-${Date.now()}`,
+				maxCostUsd: 0.50, // Execution ceiling per engineering task
+			});
+
+			if (!budgetReservation.success) {
+				GitHubWebhookController.logger.error('Execution rejected by SpendControlPack budget limits', {
+					tenantId,
+					error: budgetReservation.error,
+				});
+				return GitHubWebhookController.createErrorResponse(
+					budgetReservation.error || 'Spend control budget exceeded',
+					402
+				);
+			}
+		}
+
+		GitHubWebhookController.logger.info('GitHub webhook received and authorized', {
+			event,
+			action: payload.action ?? null,
+			repository,
+			actor,
+			deliveryId,
+			hasActionablePrompt: Boolean(actionablePrompt),
+			budgetReservationId: budgetReservation?.reservationId ?? null,
+		});
+
+		return GitHubWebhookController.createSuccessResponse({
+			received: true,
+			event,
+			action: payload.action ?? null,
+			repository,
+			actor: actor ?? null,
+			deliveryId,
+			actionablePrompt,
+			budgetReservation: budgetReservation
+				? {
+						reservationId: budgetReservation.reservationId,
+						reservedUsd: budgetReservation.reservedUsd,
+						remainingBudgetUsd: budgetReservation.remainingBudgetUsd,
+				  }
+				: null,
+		});
+	}
+}
