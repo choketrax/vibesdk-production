@@ -14,4 +14,19 @@ export function setupGitHubWebhookRoutes(app: Hono<AppEnv>): void {
 		setAuthLevel(AuthConfig.public),
 		adaptController(GitHubWebhookController, GitHubWebhookController.handleWebhook)
 	);
+	app.post(
+		'/api/webhooks/github/ci',
+		setAuthLevel(AuthConfig.public),
+		adaptController(GitHubWebhookController, GitHubWebhookController.handlePrePrCi)
+	);
+	app.post(
+		'/api/webhooks/github/ci/status',
+		setAuthLevel(AuthConfig.public),
+		adaptController(GitHubWebhookController, GitHubWebhookController.handlePrePrCiStatus)
+	);
+	app.post(
+		'/api/webhooks/github/ci/cancel',
+		setAuthLevel(AuthConfig.public),
+		adaptController(GitHubWebhookController, GitHubWebhookController.handlePrePrCiCancel)
+	);
 }
