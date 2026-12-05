@@ -82,7 +82,39 @@ export class CIWorkflow extends WorkflowEntrypoint<Env, VibeCiWorkflowParams> {
 		const params = event.payload;
 		const instanceId = buildSandboxInstanceId(params.runId);
 		const sandboxBinding = (this.env as unknown as { Sandbox?: any }).Sandbox;
-		const r2 = (this.env as unknown as { TEMPLATES_BUCKET?: R2Bucket }).TEMPLATES_BUCKET;
+		const r2 = (this.env as unknown as { CI_STORAGE?: R2Bucket }).CI_STORAGE;
+		if (!r2) {
+			await SpendControlBudgetService.settleBudget(this.env, {
+				tenantId: params.tenantId,
+				reservationId: params.reservationId,
+				actualCostUsd: 0,
+			});
+			return {
+				runId: params.runId,
+				success: false,
+				tenantId: params.tenantId,
+				repository: params.repository,
+				commitSha: params.commitSha,
+				pipeline: params.pipeline,
+				cacheRestored: false,
+				steps: [
+					{
+						name: 'ci-storage-policy',
+						success: false,
+						exitCode: 1,
+						stdout: '',
+						stderr: 'CI_STORAGE binding is not configured; failing closed without TEMPLATES_BUCKET fallback.',
+						durationMs: 0,
+					},
+				],
+				settledCostUsd: 0,
+				cleanedUp: true,
+				ciResult: {
+					conclusion: 'failure',
+					durationMs: 0,
+				},
+			};
+		}
 
 		const stepOutcomes: VibeCiStepOutcome[] = [];
 		let cacheRestored = false;

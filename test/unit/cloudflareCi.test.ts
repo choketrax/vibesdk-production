@@ -322,7 +322,7 @@ describe('Cloudflare CI Pre-PR Verification Engine', () => {
 
 		const env = {
 			VibecoderStore: kv,
-			TEMPLATES_BUCKET: mockR2,
+			CI_STORAGE: mockR2,
 			GITHUB_WEBHOOK_SECRET: 'global-fallback-secret',
 		} as unknown as Env;
 
@@ -390,6 +390,10 @@ describe('Cloudflare CI Pre-PR Verification Engine', () => {
 		const env = {
 			VibecoderStore: staleKv,
 			DORateLimitStore: mockDo,
+			CI_STORAGE: {
+				list: async () => ({ objects: [], truncated: false }),
+				delete: async () => {},
+			} as unknown as R2Bucket,
 			GITHUB_WEBHOOK_SECRET: 'global-secret',
 		} as unknown as Env;
 
@@ -416,5 +420,26 @@ describe('Cloudflare CI Pre-PR Verification Engine', () => {
 		expect(sbA.length).toBeLessThanOrEqual(63);
 		expect(sbB.length).toBeLessThanOrEqual(63);
 		expect(sbA).not.toBe(sbB);
+	});
+
+	it('15. Fails closed if CI_STORAGE is missing without falling back to TEMPLATES_BUCKET', async () => {
+		let templatesTouched = false;
+		const mockTemplatesR2 = {
+			list: async () => {
+				templatesTouched = true;
+				return { objects: [], truncated: false };
+			},
+			delete: async () => {
+				templatesTouched = true;
+			},
+		} as unknown as R2Bucket;
+
+		const env = {
+			TEMPLATES_BUCKET: mockTemplatesR2,
+			VibecoderStore: createMockKV({}),
+		} as unknown as Env;
+
+		await expect(purgeTenantCiData(env, 'acme')).rejects.toThrow(/CI_STORAGE binding is not configured/);
+		expect(templatesTouched).toBe(false);
 	});
 });

@@ -162,6 +162,11 @@
         "binding": "TEMPLATES_BUCKET",
         "bucket_name": "vibesdk-templates",
         "remote": true
+      },
+      {
+        "binding": "CI_STORAGE",
+        "bucket_name": "vibesdk-ci-staging",
+        "remote": true
       }
     ],
     "kv_namespaces": [

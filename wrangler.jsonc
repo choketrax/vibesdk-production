@@ -166,6 +166,11 @@
       {
         "binding": "TEMPLATES_BUCKET",
         "bucket_name": "vibesdk-templates","preview_bucket_name": "vibesdk-templates"
+      },
+      {
+        "binding": "CI_STORAGE",
+        "bucket_name": "vibesdk-ci-production",
+        "preview_bucket_name": "vibesdk-ci-production"
       }
     ],
     "kv_namespaces": [
