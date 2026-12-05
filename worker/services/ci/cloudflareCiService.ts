@@ -16,13 +16,13 @@ export const AUTHORIZED_CI_PIPELINES: Record<
 > = {
 	'test-only': [{ name: 'test', command: 'bun test', timeoutMs: 60000 }],
 	verify: [
-		{ name: 'typecheck', command: 'bun run typecheck --if-present', timeoutMs: 60000 },
+		{ name: 'typecheck', command: 'bun run typecheck', timeoutMs: 60000 },
 		{ name: 'test', command: 'bun test', timeoutMs: 60000 },
 	],
 	'build-and-test': [
-		{ name: 'typecheck', command: 'bun run typecheck --if-present', timeoutMs: 60000 },
+		{ name: 'typecheck', command: 'bun run typecheck', timeoutMs: 60000 },
 		{ name: 'test', command: 'bun test', timeoutMs: 60000 },
-		{ name: 'build', command: 'bun run build --if-present', timeoutMs: 90000 },
+		{ name: 'build', command: 'bun run build', timeoutMs: 90000 },
 	],
 };
 
