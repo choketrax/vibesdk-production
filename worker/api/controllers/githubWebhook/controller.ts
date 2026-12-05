@@ -632,9 +632,9 @@ export class GitHubWebhookController extends BaseController {
 			);
 		}
 
-		const r2 = (env as unknown as { TEMPLATES_BUCKET?: R2Bucket }).TEMPLATES_BUCKET;
+		const r2 = (env as unknown as { CI_STORAGE?: R2Bucket }).CI_STORAGE;
 		if (!r2) {
-			return GitHubWebhookController.createErrorResponse('Artifact storage is not configured', 500);
+			return GitHubWebhookController.createErrorResponse('CI_STORAGE binding is not configured', 500);
 		}
 		const obj = await r2.get(key);
 		if (!obj) {

@@ -390,9 +390,11 @@ export async function purgeTenantCiData(
 		revokedInDo = true;
 	}
 
-	const r2 = (env as unknown as { TEMPLATES_BUCKET?: R2Bucket }).TEMPLATES_BUCKET;
-	if (r2) {
-		const prefixes = Array.from(
+	const r2 = (env as unknown as { CI_STORAGE?: R2Bucket }).CI_STORAGE;
+	if (!r2) {
+		throw new Error('CI_STORAGE binding is not configured; refusing to fall back to TEMPLATES_BUCKET.');
+	}
+	const prefixes = Array.from(
 			new Set([
 				`ci-artifacts/${normalized}/`,
 				`ci-cache/${normalized}/`,
@@ -411,7 +413,6 @@ export async function purgeTenantCiData(
 				cursor = listed.truncated ? listed.cursor : undefined;
 			} while (cursor);
 		}
-	}
 
 	const kv = (env as unknown as { VibecoderStore?: KVNamespace }).VibecoderStore;
 	if (kv && normalized) {
