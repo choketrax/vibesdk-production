@@ -235,4 +235,13 @@ describe('Cloudflare CI Pre-PR Verification Engine', () => {
 		expect(s2.totalSpentUsd).toBe(0.02);
 		expect((s2 as any).alreadySettled).toBe(true);
 	});
+
+	it('8. Required pipeline stages fail closed when scripts are missing (no --if-present)', async () => {
+		const { AUTHORIZED_CI_PIPELINES } = await import('../../worker/services/ci/cloudflareCiService');
+		for (const preset of ['verify', 'build-and-test'] as const) {
+			for (const step of AUTHORIZED_CI_PIPELINES[preset]) {
+				expect(step.command).not.toContain('--if-present');
+			}
+		}
+	});
 });
