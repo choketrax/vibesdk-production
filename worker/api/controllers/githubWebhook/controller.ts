@@ -5,6 +5,11 @@ import {
 	SpendControlBudgetService,
 	BudgetReservationResult,
 } from '../../../services/spend-control/budgetService';
+import {
+	AUTHORIZED_CI_PIPELINES,
+	type AuthorizedCiPipeline,
+	type VibeCiWorkflowParams,
+} from '../../../services/ci/cloudflareCiService';
 
 export interface GitHubWebhookPayload {
 	action?: string;
@@ -296,5 +301,251 @@ export class GitHubWebhookController extends BaseController {
 				  }
 				: null,
 		});
+	}
+
+	/**
+	 * Execute pre-PR CI verification via CloudflareCiService + UserAppSandboxService.
+	 * Protected by HMAC-SHA256 signature, tenant repository allowlist, and SpendControlBudgetService.
+	 */
+	static async handlePrePrCi(
+		request: Request,
+		env: Env,
+		_ctx: ExecutionContext,
+		_context: RouteContext
+	): Promise<Response> {
+		const rawBody = await request.text();
+		const signature = request.headers.get('X-Hub-Signature-256');
+		const webhookSecret = (env as unknown as Record<string, string | undefined>).GITHUB_WEBHOOK_SECRET;
+
+		if (!webhookSecret?.trim()) {
+			return GitHubWebhookController.createErrorResponse('Webhook secret is not configured', 500);
+		}
+		const valid = await verifyGitHubSignature(rawBody, signature, webhookSecret.trim());
+		if (!valid) {
+			return GitHubWebhookController.createErrorResponse('Invalid webhook signature', 401);
+		}
+
+		let body: {
+			repository?: string;
+			branch?: string;
+			commitSha?: string;
+			actor?: string;
+			cacheKey?: string;
+			maxCostUsd?: number;
+			pipeline?: string;
+			steps?: unknown;
+			command?: unknown;
+		};
+		try {
+			body = JSON.parse(rawBody);
+		} catch {
+			return GitHubWebhookController.createErrorResponse('Invalid JSON payload', 400);
+		}
+
+		// Security: Reject arbitrary shell commands from webhook payloads
+		if (body.steps !== undefined || body.command !== undefined) {
+			return GitHubWebhookController.createErrorResponse(
+				'Arbitrary shell commands are not permitted; specify an authorized pipeline preset.',
+				400
+			);
+		}
+
+		const pipelineKey = (body.pipeline || 'verify') as AuthorizedCiPipeline;
+		if (!(pipelineKey in AUTHORIZED_CI_PIPELINES)) {
+			return GitHubWebhookController.createErrorResponse(
+				`Unsupported pipeline preset: ${body.pipeline}`,
+				400
+			);
+		}
+
+		const repository = body.repository || '';
+		const allowedRepos = (env as unknown as Record<string, string | undefined>).ALLOWED_GITHUB_REPOS;
+		if (allowedRepos?.trim() && repository) {
+			const allowedList = allowedRepos.split(',').map((r) => r.trim().toLowerCase());
+			if (!allowedList.includes(repository.toLowerCase())) {
+				return GitHubWebhookController.createErrorResponse('Unauthorized repository for this tenant', 403);
+			}
+		}
+
+		const tenantId = repository.split('/')[0] || '';
+		if (!tenantId || !repository) {
+			return GitHubWebhookController.createErrorResponse('Repository and tenant identity are required', 400);
+		}
+
+		const runId = `ci-${tenantId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+		const maxCostUsd = body.maxCostUsd ?? 0.25;
+
+		// Governance: Atomic budget reservation before launching durable Workflow
+		const reservation = await SpendControlBudgetService.reserveBudget(env, {
+			tenantId,
+			taskId: runId,
+			maxCostUsd,
+		});
+		if (!reservation.success) {
+			return GitHubWebhookController.createErrorResponse(
+				reservation.error || 'Spend control budget exceeded',
+				402
+			);
+		}
+
+		const ciWorkflow = (env as unknown as { CI_WORKFLOW?: Workflow<VibeCiWorkflowParams> }).CI_WORKFLOW;
+		if (!ciWorkflow) {
+			await SpendControlBudgetService.settleBudget(env, {
+				tenantId,
+				reservationId: reservation.reservationId,
+				actualCostUsd: 0,
+			});
+			return GitHubWebhookController.createErrorResponse('CI_WORKFLOW binding is not configured', 500);
+		}
+
+		const instance = await ciWorkflow.create({
+			id: runId,
+			params: {
+				runId,
+				tenantId,
+				repository,
+				branch: body.branch || 'main',
+				commitSha: body.commitSha || 'HEAD',
+				pipeline: pipelineKey,
+				reservationId: reservation.reservationId,
+				maxCostUsd,
+				cacheKey: body.cacheKey,
+			},
+		});
+
+		return new Response(
+			JSON.stringify({
+				success: true,
+				data: {
+					runId,
+					workflowInstanceId: instance.id,
+					status: 'queued',
+					pipeline: pipelineKey,
+					repository,
+					commitSha: body.commitSha || 'HEAD',
+					budgetReservationId: reservation.reservationId,
+				},
+			}),
+			{ status: 202, headers: { 'Content-Type': 'application/json' } }
+		);
+	}
+
+	/**
+	 * Query status and durable output of an asynchronous Cloudflare CI Workflow run.
+	 */
+	static async handlePrePrCiStatus(
+		request: Request,
+		env: Env,
+		_ctx: ExecutionContext,
+		_context: RouteContext
+	): Promise<Response> {
+		const rawBody = await request.text();
+		const signature = request.headers.get('X-Hub-Signature-256');
+		const webhookSecret = (env as unknown as Record<string, string | undefined>).GITHUB_WEBHOOK_SECRET;
+		if (!webhookSecret?.trim()) {
+			return GitHubWebhookController.createErrorResponse('Webhook secret is not configured', 500);
+		}
+		if (!(await verifyGitHubSignature(rawBody, signature, webhookSecret.trim()))) {
+			return GitHubWebhookController.createErrorResponse('Invalid webhook signature', 401);
+		}
+
+		const { runId, repository } = JSON.parse(rawBody) as { runId?: string; repository?: string };
+		if (!runId || !repository) {
+			return GitHubWebhookController.createErrorResponse('runId and repository are required', 400);
+		}
+		const tenantId = repository.split('/')[0] || '';
+		const allowedRepos = (env as unknown as Record<string, string | undefined>).ALLOWED_GITHUB_REPOS;
+		if (allowedRepos?.trim()) {
+			const allowedList = allowedRepos.split(',').map((r) => r.trim().toLowerCase());
+			if (!allowedList.includes(repository.toLowerCase())) {
+				return GitHubWebhookController.createErrorResponse('Unauthorized repository for this tenant', 403);
+			}
+		}
+		if (!runId.startsWith(`ci-${tenantId}-`)) {
+			return GitHubWebhookController.createErrorResponse('Forbidden: cross-tenant CI run access denied', 403);
+		}
+
+		const ciWorkflow = (env as unknown as { CI_WORKFLOW?: Workflow<VibeCiWorkflowParams> }).CI_WORKFLOW;
+		if (!ciWorkflow) {
+			return GitHubWebhookController.createErrorResponse('CI_WORKFLOW binding is not configured', 500);
+		}
+
+		const instance = await ciWorkflow.get(runId);
+		const status = await instance.status();
+		return new Response(JSON.stringify({ success: true, data: { runId, ...status } }), {
+			status: 200,
+			headers: { 'Content-Type': 'application/json' },
+		});
+	}
+
+	/**
+	 * Cancel an active Cloudflare CI Workflow run, destroy its sandbox, and settle budget.
+	 */
+	static async handlePrePrCiCancel(
+		request: Request,
+		env: Env,
+		_ctx: ExecutionContext,
+		_context: RouteContext
+	): Promise<Response> {
+		const rawBody = await request.text();
+		const signature = request.headers.get('X-Hub-Signature-256');
+		const webhookSecret = (env as unknown as Record<string, string | undefined>).GITHUB_WEBHOOK_SECRET;
+		if (!webhookSecret?.trim()) {
+			return GitHubWebhookController.createErrorResponse('Webhook secret is not configured', 500);
+		}
+		if (!(await verifyGitHubSignature(rawBody, signature, webhookSecret.trim()))) {
+			return GitHubWebhookController.createErrorResponse('Invalid webhook signature', 401);
+		}
+
+		const { runId, tenantId, repository, reservationId } = JSON.parse(rawBody) as {
+			runId?: string;
+			tenantId?: string;
+			repository?: string;
+			reservationId?: string;
+		};
+		if (!runId || !tenantId) {
+			return GitHubWebhookController.createErrorResponse('runId and tenantId are required', 400);
+		}
+		const allowedRepos = (env as unknown as Record<string, string | undefined>).ALLOWED_GITHUB_REPOS;
+		if (allowedRepos?.trim() && repository) {
+			const allowedList = allowedRepos.split(',').map((r) => r.trim().toLowerCase());
+			if (!allowedList.includes(repository.toLowerCase())) {
+				return GitHubWebhookController.createErrorResponse('Unauthorized repository for this tenant', 403);
+			}
+		}
+		if (!runId.startsWith(`ci-${tenantId}-`)) {
+			return GitHubWebhookController.createErrorResponse('Forbidden: cross-tenant CI run cancellation denied', 403);
+		}
+
+		const ciWorkflow = (env as unknown as { CI_WORKFLOW?: Workflow<VibeCiWorkflowParams> }).CI_WORKFLOW;
+		if (!ciWorkflow) {
+			return GitHubWebhookController.createErrorResponse('CI_WORKFLOW binding is not configured', 500);
+		}
+
+		const instance = await ciWorkflow.get(runId);
+		await instance.terminate();
+
+		const sandboxBinding = (env as unknown as { Sandbox?: any }).Sandbox;
+		if (sandboxBinding) {
+			try {
+				const { getSandbox } = await import('@cloudflare/sandbox');
+				await getSandbox(sandboxBinding, `ci-${tenantId}-${runId}`).destroy();
+			} catch {
+				// Sandbox may already be destroyed
+			}
+		}
+
+		if (reservationId) {
+			await SpendControlBudgetService.settleBudget(env, {
+				tenantId,
+				reservationId,
+				actualCostUsd: 0,
+			});
+		}
+
+		return new Response(
+			JSON.stringify({ success: true, data: { runId, cancelled: true, cleanedUp: true } }),
+			{ status: 200, headers: { 'Content-Type': 'application/json' } }
+		);
 	}
 }

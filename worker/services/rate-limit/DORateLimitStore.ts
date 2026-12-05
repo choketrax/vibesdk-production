@@ -298,7 +298,7 @@ export class DORateLimitStore extends DurableObject<Env> {
     }
 
     /**
-     * Transactional Spend Control Pack Budget Settlement.
+     * Transactional Spend Control Pack Budget Settlement (strictly idempotent).
      */
     async settleBudget(
         tenantId: string,
@@ -310,26 +310,42 @@ export class DORateLimitStore extends DurableObject<Env> {
         settledUsd: number;
         totalSpentUsd: number;
         remainingBudgetUsd: number;
+        alreadySettled?: boolean;
     }> {
         const balanceKey = `spend:${tenantId}:spent`;
         const reservationsKey = `spend:${tenantId}:reservations`;
+        const settledKey = `spend:settled:${reservationId}`;
 
         let currentSpent = (await this.ctx.storage.get<number>(balanceKey)) || 0;
         const reservations = (await this.ctx.storage.get<Record<string, number>>(reservationsKey)) || {};
+        const totalReserved = Object.values(reservations).reduce((sum, val) => sum + val, 0);
+
+        const priorSettled = await this.ctx.storage.get<number>(settledKey);
+        if (priorSettled !== undefined) {
+            return {
+                success: true,
+                settledUsd: priorSettled,
+                totalSpentUsd: currentSpent,
+                remainingBudgetUsd: Math.max(0, ceilingUsd - currentSpent - totalReserved),
+                alreadySettled: true,
+            };
+        }
 
         delete reservations[reservationId];
         currentSpent += actualCostUsd;
 
+        await this.ctx.storage.put(settledKey, actualCostUsd);
         await this.ctx.storage.put(balanceKey, currentSpent);
         await this.ctx.storage.put(reservationsKey, reservations);
 
-        const totalReserved = Object.values(reservations).reduce((sum, val) => sum + val, 0);
+        const remainingReserved = Object.values(reservations).reduce((sum, val) => sum + val, 0);
 
         return {
             success: true,
             settledUsd: actualCostUsd,
             totalSpentUsd: currentSpent,
-            remainingBudgetUsd: Math.max(0, ceilingUsd - currentSpent - totalReserved),
+            remainingBudgetUsd: Math.max(0, ceilingUsd - currentSpent - remainingReserved),
+            alreadySettled: false,
         };
     }
 

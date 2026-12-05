@@ -150,6 +150,13 @@
             "binding": "LOADER"
         }
     ],
+    "workflows": [
+        {
+            "name": "vibesdk-staging-ci-workflow",
+            "binding": "CI_WORKFLOW",
+            "class_name": "CIWorkflow"
+        }
+    ],
     "r2_buckets": [
       {
         "binding": "TEMPLATES_BUCKET",

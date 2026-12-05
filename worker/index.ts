@@ -35,6 +35,7 @@ export { AppAIProxy } from './services/ai-proxy/AppAIProxy';
 // ThinkAgent (@cloudflare/think) — the agentic loop harness (model ↔ tools).
 // Bound as THINK_DO in wrangler.
 export { ThinkAgent } from './agents/think/ThinkAgent';
+export { CIWorkflow } from './workflows/VibeCIWorkflow';
 
 // export const CodeGeneratorAgent = Sentry.instrumentDurableObjectWithSentry(sentryOptions, CodeGeneratorAgent);
 // export const DORateLimitStore = Sentry.instrumentDurableObjectWithSentry(sentryOptions, BaseDORateLimitStore);
