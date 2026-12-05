@@ -1,5 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import { CloudflareCiService, type SandboxExecutor } from '../../worker/services/ci/cloudflareCiService';
+import {
+	buildSandboxInstanceId,
+	CloudflareCiService,
+	purgeTenantCiData,
+	resolveRepoPipelineProfile,
+	resolveTenantWebhookPolicy,
+	type SandboxExecutor,
+} from '../../worker/services/ci/cloudflareCiService';
 
 function createMockKV(initial: Record<string, string> = {}): KVNamespace {
 	const store = new Map<string, string>(Object.entries(initial));
@@ -243,5 +250,171 @@ describe('Cloudflare CI Pre-PR Verification Engine', () => {
 				expect(step.command).not.toContain('--if-present');
 			}
 		}
+	});
+
+	it('9. Resolves repository-aware package manager, lockfile, and scripts without mutating lockfiles', async () => {
+		const { resolveRepoPipelineProfile } = await import('../../worker/services/ci/cloudflareCiService');
+
+		const npmProfile = resolveRepoPipelineProfile(
+			JSON.stringify({ scripts: { 'type-check': 'tsc --noEmit', test: 'vitest run' } }),
+			['package-lock.json']
+		);
+		expect(npmProfile.packageManager).toBe('npm');
+		expect(npmProfile.lockfile).toBe('package-lock.json');
+		expect(npmProfile.installCommand).toBe('npm ci');
+		expect(npmProfile.resolvedScripts.typecheck).toBe('npm run type-check');
+		expect(npmProfile.resolvedScripts.test).toBe('npm run test');
+		expect(npmProfile.resolvedScripts.build).toBeNull();
+
+		const bunProfile = resolveRepoPipelineProfile(
+			JSON.stringify({ scripts: { typecheck: 'tsc --noEmit', test: 'bun test', build: 'bun build' } }),
+			['bun.lock']
+		);
+		expect(bunProfile.packageManager).toBe('bun');
+		expect(bunProfile.installCommand).toBe('bun install --frozen-lockfile');
+		expect(bunProfile.resolvedScripts.typecheck).toBe('bun run typecheck');
+		expect(bunProfile.resolvedScripts.build).toBe('bun run build');
+
+		const bunbProfile = resolveRepoPipelineProfile(
+			JSON.stringify({ scripts: { test: 'bun test' } }),
+			['bun.lockb']
+		);
+		expect(bunbProfile.installCommand).toBe('bun install --frozen-lockfile');
+	});
+
+	it('10. Rejects ambiguous multiple lockfiles and conflicting packageManager declarations', async () => {
+		const { resolveRepoPipelineProfile } = await import('../../worker/services/ci/cloudflareCiService');
+
+		expect(() =>
+			resolveRepoPipelineProfile(JSON.stringify({ scripts: { test: 'vitest' } }), ['package-lock.json', 'bun.lock'])
+		).toThrow('Ambiguous package manager configuration');
+
+		expect(() =>
+			resolveRepoPipelineProfile(
+				JSON.stringify({ packageManager: 'pnpm@9.0.0', scripts: { test: 'vitest' } }),
+				['package-lock.json']
+			)
+		).toThrow('Conflicting package manager configuration');
+	});
+
+	it('11. Enforces tenant-specific webhook credentials and data purge isolation', async () => {
+		const { resolveTenantWebhookPolicy, purgeTenantCiData } = await import(
+			'../../worker/services/ci/cloudflareCiService'
+		);
+
+		const kv = createMockKV({
+			'tenant:acme:webhook_policy': JSON.stringify({
+				webhookSecret: 'acme-isolated-secret',
+				allowedRepos: ['acme/web-app'],
+				allowedActors: ['acme-bot'],
+			}),
+		});
+
+		const deletedR2: string[] = [];
+		const mockR2 = {
+			list: async ({ prefix }: { prefix: string }) => ({
+				objects: [{ key: `${prefix}run1.json` }],
+			}),
+			delete: async (keys: string[]) => {
+				deletedR2.push(...keys);
+			},
+		} as unknown as R2Bucket;
+
+		const env = {
+			VibecoderStore: kv,
+			TEMPLATES_BUCKET: mockR2,
+			GITHUB_WEBHOOK_SECRET: 'global-fallback-secret',
+		} as unknown as Env;
+
+		const acmePolicy = await resolveTenantWebhookPolicy(env, 'acme');
+		expect(acmePolicy.source).toBe('tenant-kv');
+		expect(acmePolicy.webhookSecret).toBe('acme-isolated-secret');
+		expect(acmePolicy.allowedRepos).toEqual(['acme/web-app']);
+
+		const otherPolicy = await resolveTenantWebhookPolicy(env, 'other-org', 'other-org/repo');
+		expect(otherPolicy.source).toBe('missing-tenant-policy');
+		expect(otherPolicy.webhookSecret).toBeUndefined();
+
+		const purge = await purgeTenantCiData(env, 'acme');
+		expect(purge.deletedR2Objects).toBe(2);
+		expect(purge.deletedKvKeys).toBe(1);
+		expect(deletedR2).toEqual(['ci-artifacts/acme/run1.json', 'ci-cache/acme/run1.json']);
+	});
+
+	it('12. Resolves compatible package manager versions and rejects unapproved versions', () => {
+		const bunV2 = resolveRepoPipelineProfile(
+			JSON.stringify({ scripts: { typecheck: 'tsc --noEmit', test: 'bun test', build: 'bun build' } }),
+			['bun.lock'],
+			{ bunLockfileVersion: 2 }
+		);
+		expect(bunV2.packageManager).toBe('bun');
+		expect(bunV2.packageManagerVersion).toBe('1.4.5');
+		expect(bunV2.installCommand).toBe('bun install --frozen-lockfile');
+
+		const pinnedPnpm = resolveRepoPipelineProfile(
+			JSON.stringify({ packageManager: 'pnpm@9.15.0', scripts: { test: 'pnpm test' } }),
+			['pnpm-lock.yaml']
+		);
+		expect(pinnedPnpm.packageManager).toBe('pnpm');
+		expect(pinnedPnpm.packageManagerVersion).toBe('9.15.0');
+
+		expect(() =>
+			resolveRepoPipelineProfile(
+				JSON.stringify({ packageManager: 'bun@0.5.0', scripts: { test: 'bun test' } }),
+				['bun.lock']
+			)
+		).toThrow(/Unsupported package manager version/);
+	});
+
+	it('13. Enforces strongly-consistent DO revocation even when KV still serves stale policy', async () => {
+		const revokedSet = new Set<string>();
+		const staleKv = {
+			get: async (key: string) =>
+				key === 'tenant:stale-tenant:webhook_policy'
+					? JSON.stringify({ webhookSecret: 'stale-secret', allowedRepos: ['stale-tenant/app'] })
+					: null,
+			delete: async () => {},
+		} as unknown as KVNamespace;
+
+		const mockDo = {
+			getByName: (name: string) => ({
+				setTenantRevoked: async (revoked: boolean) => {
+					if (revoked) revokedSet.add(name);
+					else revokedSet.delete(name);
+					return { revoked, updatedAt: Date.now() };
+				},
+				isTenantRevoked: async () => revokedSet.has(name),
+			}),
+		};
+
+		const env = {
+			VibecoderStore: staleKv,
+			DORateLimitStore: mockDo,
+			GITHUB_WEBHOOK_SECRET: 'global-secret',
+		} as unknown as Env;
+
+		const beforePurge = await resolveTenantWebhookPolicy(env, 'stale-tenant', 'stale-tenant/app');
+		expect(beforePurge.source).toBe('tenant-kv');
+		expect(beforePurge.webhookSecret).toBe('stale-secret');
+
+		await purgeTenantCiData(env, 'stale-tenant');
+
+		// Even though staleKv.get still returns the cached policy, DO revocation blocks it immediately
+		const afterPurge = await resolveTenantWebhookPolicy(env, 'stale-tenant', 'stale-tenant/app');
+		expect(afterPurge.source).toBe('revoked');
+		expect(afterPurge.webhookSecret).toBeUndefined();
+	});
+
+	it('14. Generates unique sandbox IDs within 63-character limit for long tenant/run IDs', () => {
+		const shortId = 'ci-acme-123-abc';
+		expect(buildSandboxInstanceId(shortId)).toBe(shortId);
+
+		const longA = 'ci-extremely-long-enterprise-tenant-identifier-001-1796436854705-aaaaaa';
+		const longB = 'ci-extremely-long-enterprise-tenant-identifier-001-1796436854705-bbbbbb';
+		const sbA = buildSandboxInstanceId(longA);
+		const sbB = buildSandboxInstanceId(longB);
+		expect(sbA.length).toBeLessThanOrEqual(63);
+		expect(sbB.length).toBeLessThanOrEqual(63);
+		expect(sbA).not.toBe(sbB);
 	});
 });
