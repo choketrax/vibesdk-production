@@ -29,4 +29,14 @@ export function setupGitHubWebhookRoutes(app: Hono<AppEnv>): void {
 		setAuthLevel(AuthConfig.public),
 		adaptController(GitHubWebhookController, GitHubWebhookController.handlePrePrCiCancel)
 	);
+	app.post(
+		'/api/webhooks/github/ci/artifact',
+		setAuthLevel(AuthConfig.public),
+		adaptController(GitHubWebhookController, GitHubWebhookController.handlePrePrCiArtifact)
+	);
+	app.post(
+		'/api/webhooks/github/ci/tenant/purge',
+		setAuthLevel(AuthConfig.public),
+		adaptController(GitHubWebhookController, GitHubWebhookController.handleTenantPurge)
+	);
 }

@@ -7,6 +7,9 @@ import {
 } from '../../../services/spend-control/budgetService';
 import {
 	AUTHORIZED_CI_PIPELINES,
+	buildSandboxInstanceId,
+	purgeTenantCiData,
+	resolveTenantWebhookPolicy,
 	type AuthorizedCiPipeline,
 	type VibeCiWorkflowParams,
 } from '../../../services/ci/cloudflareCiService';
@@ -178,16 +181,28 @@ export class GitHubWebhookController extends BaseController {
 		const signature = request.headers.get('X-Hub-Signature-256');
 		const rawBody = await request.text();
 
-		const webhookSecret = (env as unknown as Record<string, string | undefined>)
-			.GITHUB_WEBHOOK_SECRET;
+		let parsedTenantId: string | null = null;
+		let parsedRepo: string | null = null;
+		try {
+			const peek = JSON.parse(rawBody) as { repository?: { full_name?: string } };
+			parsedRepo = peek.repository?.full_name ?? null;
+			parsedTenantId = parsedRepo?.split('/')[0] ?? null;
+		} catch {
+			// Invalid JSON will be handled after signature check
+		}
 
-		// Security: Fail closed if secret is not configured
+		const policy = await resolveTenantWebhookPolicy(env, parsedTenantId, parsedRepo);
+		const webhookSecret = policy.webhookSecret;
+
+		// Security: Fail closed if secret is not configured or tenant policy is missing/revoked
 		if (!webhookSecret?.trim()) {
 			GitHubWebhookController.logger.error('Webhook rejected: GITHUB_WEBHOOK_SECRET is not configured (fail-closed)', {
 				event,
 				deliveryId,
+				policySource: policy.source,
 			});
-			return GitHubWebhookController.createErrorResponse('Webhook secret is not configured', 500);
+			const status = policy.source === 'revoked' || policy.source === 'missing-tenant-policy' ? 401 : 500;
+			return GitHubWebhookController.createErrorResponse('Webhook secret is not configured', status);
 		}
 
 		const valid = await verifyGitHubSignature(rawBody, signature, webhookSecret.trim());
@@ -224,13 +239,12 @@ export class GitHubWebhookController extends BaseController {
 		const repository = payload.repository?.full_name ?? null;
 
 		// Security: Prevent cross-tenant repository access if tenant repository allowlist is defined
-		const allowedRepos = (env as unknown as Record<string, string | undefined>).ALLOWED_GITHUB_REPOS;
-		if (allowedRepos?.trim() && repository) {
-			const allowedList = allowedRepos.split(',').map((r) => r.trim().toLowerCase());
-			if (!allowedList.includes(repository.toLowerCase())) {
+		if (policy.allowedRepos && repository) {
+			if (!policy.allowedRepos.includes(repository.toLowerCase())) {
 				GitHubWebhookController.logger.warn('Rejected cross-tenant webhook repository access', {
 					repository,
 					event,
+					policySource: policy.source,
 				});
 				return GitHubWebhookController.createErrorResponse('Unauthorized repository for this tenant', 403);
 			}
@@ -238,14 +252,13 @@ export class GitHubWebhookController extends BaseController {
 
 		// Security: Bind repository authorization to verified tenant identity and GitHub actor permissions
 		const actor = payload.sender?.login;
-		const allowedActors = (env as unknown as Record<string, string | undefined>).ALLOWED_GITHUB_ACTORS;
-		if (allowedActors?.trim() && actor) {
-			const allowedActorList = allowedActors.split(',').map((a) => a.trim().toLowerCase());
-			if (!allowedActorList.includes(actor.toLowerCase())) {
+		if (policy.allowedActors && actor) {
+			if (!policy.allowedActors.includes(actor.toLowerCase())) {
 				GitHubWebhookController.logger.warn('Rejected unauthorized GitHub actor', {
 					actor,
 					repository,
 					event,
+					policySource: policy.source,
 				});
 				return GitHubWebhookController.createErrorResponse(`Unauthorized GitHub actor: ${actor}`, 403);
 			}
@@ -315,18 +328,10 @@ export class GitHubWebhookController extends BaseController {
 	): Promise<Response> {
 		const rawBody = await request.text();
 		const signature = request.headers.get('X-Hub-Signature-256');
-		const webhookSecret = (env as unknown as Record<string, string | undefined>).GITHUB_WEBHOOK_SECRET;
-
-		if (!webhookSecret?.trim()) {
-			return GitHubWebhookController.createErrorResponse('Webhook secret is not configured', 500);
-		}
-		const valid = await verifyGitHubSignature(rawBody, signature, webhookSecret.trim());
-		if (!valid) {
-			return GitHubWebhookController.createErrorResponse('Invalid webhook signature', 401);
-		}
 
 		let body: {
 			repository?: string;
+			tenantId?: string;
 			branch?: string;
 			commitSha?: string;
 			actor?: string;
@@ -340,6 +345,28 @@ export class GitHubWebhookController extends BaseController {
 			body = JSON.parse(rawBody);
 		} catch {
 			return GitHubWebhookController.createErrorResponse('Invalid JSON payload', 400);
+		}
+
+		const repository = (body.repository || '').trim();
+		const repoOwner = repository.split('/')[0]?.trim().toLowerCase() || '';
+		if (!repository || !repoOwner) {
+			return GitHubWebhookController.createErrorResponse('Repository and tenant identity are required', 400);
+		}
+		if (body.tenantId && body.tenantId.trim().toLowerCase() !== repoOwner) {
+			return GitHubWebhookController.createErrorResponse('Forbidden: forged tenant identifier', 403);
+		}
+		const tenantId = repoOwner;
+
+		const policy = await resolveTenantWebhookPolicy(env, tenantId, repository);
+		if (!policy.webhookSecret?.trim()) {
+			return GitHubWebhookController.createErrorResponse(
+				`Webhook rejected: tenant policy is missing, invalid, or revoked (${policy.source})`,
+				401
+			);
+		}
+		const valid = await verifyGitHubSignature(rawBody, signature, policy.webhookSecret.trim());
+		if (!valid) {
+			return GitHubWebhookController.createErrorResponse('Invalid webhook signature', 401);
 		}
 
 		// Security: Reject arbitrary shell commands from webhook payloads
@@ -358,18 +385,13 @@ export class GitHubWebhookController extends BaseController {
 			);
 		}
 
-		const repository = body.repository || '';
-		const allowedRepos = (env as unknown as Record<string, string | undefined>).ALLOWED_GITHUB_REPOS;
-		if (allowedRepos?.trim() && repository) {
-			const allowedList = allowedRepos.split(',').map((r) => r.trim().toLowerCase());
-			if (!allowedList.includes(repository.toLowerCase())) {
-				return GitHubWebhookController.createErrorResponse('Unauthorized repository for this tenant', 403);
-			}
+		if (policy.allowedRepos && !policy.allowedRepos.includes(repository.toLowerCase())) {
+			return GitHubWebhookController.createErrorResponse('Unauthorized repository for this tenant', 403);
 		}
 
-		const tenantId = repository.split('/')[0] || '';
-		if (!tenantId || !repository) {
-			return GitHubWebhookController.createErrorResponse('Repository and tenant identity are required', 400);
+		const actor = body.actor?.trim().toLowerCase();
+		if (policy.allowedActors && (!actor || !policy.allowedActors.includes(actor))) {
+			return GitHubWebhookController.createErrorResponse('Unauthorized actor for this tenant', 403);
 		}
 
 		const runId = `ci-${tenantId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -441,25 +463,36 @@ export class GitHubWebhookController extends BaseController {
 	): Promise<Response> {
 		const rawBody = await request.text();
 		const signature = request.headers.get('X-Hub-Signature-256');
-		const webhookSecret = (env as unknown as Record<string, string | undefined>).GITHUB_WEBHOOK_SECRET;
-		if (!webhookSecret?.trim()) {
-			return GitHubWebhookController.createErrorResponse('Webhook secret is not configured', 500);
+		let parsed: { runId?: string; repository?: string; tenantId?: string };
+		try {
+			parsed = JSON.parse(rawBody);
+		} catch {
+			return GitHubWebhookController.createErrorResponse('Invalid JSON payload', 400);
 		}
-		if (!(await verifyGitHubSignature(rawBody, signature, webhookSecret.trim()))) {
-			return GitHubWebhookController.createErrorResponse('Invalid webhook signature', 401);
-		}
-
-		const { runId, repository } = JSON.parse(rawBody) as { runId?: string; repository?: string };
+		const { runId, repository, tenantId: explicitTenantId } = parsed;
 		if (!runId || !repository) {
 			return GitHubWebhookController.createErrorResponse('runId and repository are required', 400);
 		}
-		const tenantId = repository.split('/')[0] || '';
-		const allowedRepos = (env as unknown as Record<string, string | undefined>).ALLOWED_GITHUB_REPOS;
-		if (allowedRepos?.trim()) {
-			const allowedList = allowedRepos.split(',').map((r) => r.trim().toLowerCase());
-			if (!allowedList.includes(repository.toLowerCase())) {
-				return GitHubWebhookController.createErrorResponse('Unauthorized repository for this tenant', 403);
-			}
+		const tenantId = repository.split('/')[0]?.trim().toLowerCase() || '';
+		if (!tenantId) {
+			return GitHubWebhookController.createErrorResponse('Invalid repository tenant identity', 400);
+		}
+		if (explicitTenantId && explicitTenantId.trim().toLowerCase() !== tenantId) {
+			return GitHubWebhookController.createErrorResponse('Forbidden: forged tenant identifier', 403);
+		}
+
+		const policy = await resolveTenantWebhookPolicy(env, tenantId, repository);
+		if (!policy.webhookSecret?.trim()) {
+			return GitHubWebhookController.createErrorResponse(
+				`Webhook rejected: tenant policy is missing, invalid, or revoked (${policy.source})`,
+				401
+			);
+		}
+		if (!(await verifyGitHubSignature(rawBody, signature, policy.webhookSecret.trim()))) {
+			return GitHubWebhookController.createErrorResponse('Invalid webhook signature', 401);
+		}
+		if (policy.allowedRepos && !policy.allowedRepos.includes(repository.toLowerCase())) {
+			return GitHubWebhookController.createErrorResponse('Unauthorized repository for this tenant', 403);
 		}
 		if (!runId.startsWith(`ci-${tenantId}-`)) {
 			return GitHubWebhookController.createErrorResponse('Forbidden: cross-tenant CI run access denied', 403);
@@ -489,29 +522,33 @@ export class GitHubWebhookController extends BaseController {
 	): Promise<Response> {
 		const rawBody = await request.text();
 		const signature = request.headers.get('X-Hub-Signature-256');
-		const webhookSecret = (env as unknown as Record<string, string | undefined>).GITHUB_WEBHOOK_SECRET;
-		if (!webhookSecret?.trim()) {
-			return GitHubWebhookController.createErrorResponse('Webhook secret is not configured', 500);
+		let parsed: { runId?: string; tenantId?: string; repository?: string; reservationId?: string };
+		try {
+			parsed = JSON.parse(rawBody);
+		} catch {
+			return GitHubWebhookController.createErrorResponse('Invalid JSON payload', 400);
 		}
-		if (!(await verifyGitHubSignature(rawBody, signature, webhookSecret.trim()))) {
-			return GitHubWebhookController.createErrorResponse('Invalid webhook signature', 401);
-		}
-
-		const { runId, tenantId, repository, reservationId } = JSON.parse(rawBody) as {
-			runId?: string;
-			tenantId?: string;
-			repository?: string;
-			reservationId?: string;
-		};
-		if (!runId || !tenantId) {
+		const { runId, tenantId: rawTenantId, repository, reservationId } = parsed;
+		if (!runId || !rawTenantId) {
 			return GitHubWebhookController.createErrorResponse('runId and tenantId are required', 400);
 		}
-		const allowedRepos = (env as unknown as Record<string, string | undefined>).ALLOWED_GITHUB_REPOS;
-		if (allowedRepos?.trim() && repository) {
-			const allowedList = allowedRepos.split(',').map((r) => r.trim().toLowerCase());
-			if (!allowedList.includes(repository.toLowerCase())) {
-				return GitHubWebhookController.createErrorResponse('Unauthorized repository for this tenant', 403);
-			}
+		const tenantId = rawTenantId.trim().toLowerCase();
+		if (repository && repository.split('/')[0]?.trim().toLowerCase() !== tenantId) {
+			return GitHubWebhookController.createErrorResponse('Forbidden: forged tenant identifier', 403);
+		}
+
+		const policy = await resolveTenantWebhookPolicy(env, tenantId, repository ?? null);
+		if (!policy.webhookSecret?.trim()) {
+			return GitHubWebhookController.createErrorResponse(
+				`Webhook rejected: tenant policy is missing, invalid, or revoked (${policy.source})`,
+				401
+			);
+		}
+		if (!(await verifyGitHubSignature(rawBody, signature, policy.webhookSecret.trim()))) {
+			return GitHubWebhookController.createErrorResponse('Invalid webhook signature', 401);
+		}
+		if (policy.allowedRepos && repository && !policy.allowedRepos.includes(repository.toLowerCase())) {
+			return GitHubWebhookController.createErrorResponse('Unauthorized repository for this tenant', 403);
 		}
 		if (!runId.startsWith(`ci-${tenantId}-`)) {
 			return GitHubWebhookController.createErrorResponse('Forbidden: cross-tenant CI run cancellation denied', 403);
@@ -529,7 +566,7 @@ export class GitHubWebhookController extends BaseController {
 		if (sandboxBinding) {
 			try {
 				const { getSandbox } = await import('@cloudflare/sandbox');
-				await getSandbox(sandboxBinding, `ci-${tenantId}-${runId}`).destroy();
+				await getSandbox(sandboxBinding, buildSandboxInstanceId(runId)).destroy();
 			} catch {
 				// Sandbox may already be destroyed
 			}
@@ -545,6 +582,131 @@ export class GitHubWebhookController extends BaseController {
 
 		return new Response(
 			JSON.stringify({ success: true, data: { runId, cancelled: true, cleanedUp: true } }),
+			{ status: 200, headers: { 'Content-Type': 'application/json' } }
+		);
+	}
+
+	/**
+	 * Fetch a tenant-scoped CI artifact or cache object, enforcing tenant isolation.
+	 */
+	static async handlePrePrCiArtifact(
+		request: Request,
+		env: Env,
+		_ctx: ExecutionContext,
+		_context: RouteContext
+	): Promise<Response> {
+		const rawBody = await request.text();
+		const signature = request.headers.get('X-Hub-Signature-256');
+		let parsed: { tenantId?: string; repository?: string; key?: string };
+		try {
+			parsed = JSON.parse(rawBody);
+		} catch {
+			return GitHubWebhookController.createErrorResponse('Invalid JSON payload', 400);
+		}
+		const tenantId = parsed.tenantId?.trim().toLowerCase() || '';
+		const key = parsed.key?.trim() || '';
+		if (!tenantId || !key) {
+			return GitHubWebhookController.createErrorResponse('tenantId and key are required', 400);
+		}
+		if (parsed.repository && parsed.repository.split('/')[0]?.trim().toLowerCase() !== tenantId) {
+			return GitHubWebhookController.createErrorResponse('Forbidden: forged tenant identifier', 403);
+		}
+
+		const policy = await resolveTenantWebhookPolicy(env, tenantId, parsed.repository ?? null);
+		if (!policy.webhookSecret?.trim()) {
+			return GitHubWebhookController.createErrorResponse(
+				`Webhook rejected: tenant policy is missing, invalid, or revoked (${policy.source})`,
+				401
+			);
+		}
+		if (!(await verifyGitHubSignature(rawBody, signature, policy.webhookSecret.trim()))) {
+			return GitHubWebhookController.createErrorResponse('Invalid webhook signature', 401);
+		}
+
+		const allowedArtifactPrefix = `ci-artifacts/${tenantId}/`;
+		const allowedCachePrefix = `ci-cache/${tenantId}/`;
+		if (!key.startsWith(allowedArtifactPrefix) && !key.startsWith(allowedCachePrefix)) {
+			return GitHubWebhookController.createErrorResponse(
+				'Forbidden: cross-tenant artifact or cache access denied',
+				403
+			);
+		}
+
+		const r2 = (env as unknown as { TEMPLATES_BUCKET?: R2Bucket }).TEMPLATES_BUCKET;
+		if (!r2) {
+			return GitHubWebhookController.createErrorResponse('Artifact storage is not configured', 500);
+		}
+		const obj = await r2.get(key);
+		if (!obj) {
+			return GitHubWebhookController.createErrorResponse('Artifact or cache object not found', 404);
+		}
+		const content = await obj.text();
+		return new Response(
+			JSON.stringify({ success: true, data: { key, size: obj.size, content } }),
+			{ status: 200, headers: { 'Content-Type': 'application/json' } }
+		);
+	}
+
+	/**
+	 * Operator-authorized tenant offboarding/purge endpoint.
+	 * Protected strictly by operator GITHUB_WEBHOOK_SECRET HMAC signature.
+	 */
+	static async handleTenantPurge(
+		request: Request,
+		env: Env,
+		_ctx: ExecutionContext,
+		_context: RouteContext
+	): Promise<Response> {
+		const rawBody = await request.text();
+		const signature = request.headers.get('X-Hub-Signature-256');
+		const operatorSecret = (env as unknown as Record<string, string | undefined>).GITHUB_WEBHOOK_SECRET;
+		if (!operatorSecret?.trim()) {
+			return GitHubWebhookController.createErrorResponse('Operator secret is not configured', 500);
+		}
+		if (!(await verifyGitHubSignature(rawBody, signature, operatorSecret.trim()))) {
+			return GitHubWebhookController.createErrorResponse('Invalid operator signature', 401);
+		}
+
+		let parsed: { tenantId?: string; activeRunIds?: string[] };
+		try {
+			parsed = JSON.parse(rawBody);
+		} catch {
+			return GitHubWebhookController.createErrorResponse('Invalid JSON payload', 400);
+		}
+		const tenantId = parsed.tenantId?.trim().toLowerCase() || '';
+		if (!tenantId) {
+			return GitHubWebhookController.createErrorResponse('tenantId is required', 400);
+		}
+
+		// Drain/terminate any caller-specified active Workflows for this tenant before final R2/KV purge
+		const ciWorkflow = (env as unknown as { CI_WORKFLOW?: Workflow<VibeCiWorkflowParams> }).CI_WORKFLOW;
+		const sandboxBinding = (env as unknown as { Sandbox?: any }).Sandbox;
+		let terminatedWorkflows = 0;
+		if (ciWorkflow && Array.isArray(parsed.activeRunIds)) {
+			for (const runId of parsed.activeRunIds) {
+				if (typeof runId === 'string' && runId.startsWith(`ci-${tenantId}-`)) {
+					try {
+						const instance = await ciWorkflow.get(runId);
+						await instance.terminate();
+						terminatedWorkflows++;
+					} catch {
+						// Workflow may already be complete
+					}
+					if (sandboxBinding) {
+						try {
+							const { getSandbox } = await import('@cloudflare/sandbox');
+							await getSandbox(sandboxBinding, buildSandboxInstanceId(runId)).destroy();
+						} catch {
+							// Sandbox may already be destroyed
+						}
+					}
+				}
+			}
+		}
+
+		const result = await purgeTenantCiData(env, tenantId);
+		return new Response(
+			JSON.stringify({ success: true, data: { tenantId, purged: true, terminatedWorkflows, ...result } }),
 			{ status: 200, headers: { 'Content-Type': 'application/json' } }
 		);
 	}

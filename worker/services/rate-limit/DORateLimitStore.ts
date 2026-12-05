@@ -364,4 +364,22 @@ export class DORateLimitStore extends DurableObject<Env> {
     }> {
         return this.settleBudget(tenantId, reservationId, 0, ceilingUsd);
     }
+
+    /**
+     * Strongly-consistent tenant revocation state (eliminates KV eventual-consistency window).
+     */
+    async setTenantRevoked(revoked: boolean): Promise<{ revoked: boolean; updatedAt: number }> {
+        const updatedAt = Date.now();
+        if (revoked) {
+            await this.ctx.storage.put('tenant:revoked', { revoked: true, updatedAt });
+        } else {
+            await this.ctx.storage.delete('tenant:revoked');
+        }
+        return { revoked, updatedAt };
+    }
+
+    async isTenantRevoked(): Promise<boolean> {
+        const record = await this.ctx.storage.get<{ revoked: boolean }>('tenant:revoked');
+        return Boolean(record?.revoked);
+    }
 }
